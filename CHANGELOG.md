@@ -4,6 +4,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- `~/.pi/agent/AGENTS.md` is no longer dropped from Cursor prompts on the false premise that Cursor's `user` setting source loads it.
+  Cursor local agents read rules only from a workspace-root ancestor walk (`.cursor/rules/**/*.mdc`, plus `AGENTS.md` and `CLAUDE.md` when third-party extensibility is on); `user` supplies MCP, hooks, plugins, and home skill roots, but no agent-instruction markdown.
+  Removal now requires the `project` source plus the file being on that walk, so a pi agent-dir `AGENTS.md` or `CLAUDE.md` is stripped only when the agent dir is the workspace root or one of its ancestors, and an unknown `cwd` keeps the file.
+  Repo and parent-directory context files are unaffected; `PI_CURSOR_PRESERVE_PI_AGENTS_MD=1` still disables all suppression.
+
 ### Changed
 
 - LOCAL turns skip the Cursor SDK's per-process `GET /v1/models` validation when the fresh cached catalog contains the selected model, by passing a validation-only projection of that catalog (ids, aliases and max-mode variants, about 2 KB for 49 models) through the SDK's `CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON`.

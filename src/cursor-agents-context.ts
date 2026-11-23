@@ -33,9 +33,9 @@ export type PiAgentsContextFile = {
 };
 
 /** Overlap classes for pi context files that Cursor also loads via `settingSources`. */
-export type PiAgentsContextOverlap = "none" | "cursor-user-agents" | "cursor-project-rules";
+export type PiAgentsContextOverlap = "none" | "cursor-project-rules";
 
-/** Pi context filenames that can overlap Cursor project/user ambient rules. */
+/** Pi context filenames that can overlap Cursor project ambient rules. */
 const CURSOR_OVERLAPPING_CONTEXT_BASE_NAMES = new Set(["agents.md", "claude.md"]);
 
 function getAgentsContextFileBaseName(filePath: string): string {
@@ -53,30 +53,37 @@ function isPiAgentDirContextFilePath(
 	return normalized.toLowerCase() === expectedPath.toLowerCase();
 }
 
-/** Actual pi agent dir `AGENTS.md` — overlaps Cursor `user` setting source (global agent instructions). */
-function isPiAgentDirAgentsMdPath(filePath: string, agentDir: string = getAgentDir()): boolean {
-	return isPiAgentDirContextFilePath(filePath, "agents.md", agentDir);
+/** Instruction markdown pi loads from its agent dir; Cursor's `user` source loads none of these. */
+function isPiAgentDirContextMdPath(filePath: string, agentDir: string = getAgentDir()): boolean {
+	return isPiAgentDirContextFilePath(filePath, "agents.md", agentDir)
+		|| isPiAgentDirContextFilePath(filePath, "claude.md", agentDir);
 }
 
-/** Actual pi agent dir `CLAUDE.md` — kept because Cursor user rules use `~/.claude/CLAUDE.md`. */
-function isPiAgentDirClaudeMdPath(filePath: string, agentDir: string = getAgentDir()): boolean {
-	return isPiAgentDirContextFilePath(filePath, "claude.md", agentDir);
+/** True when `dirPath` is `cwd` or one of its ancestors, i.e. on Cursor's workspace-root walk. */
+function isPathAtOrAbove(dirPath: string, cwd: string): boolean {
+	const dir = normalizeDirPath(dirPath).toLowerCase();
+	const target = normalizeDirPath(cwd).toLowerCase();
+	return target === dir || target.startsWith(dir === "/" ? "/" : `${dir}/`);
 }
 
 /**
  * Classify whether a pi-loaded context file overlaps Cursor ambient rules.
- * Project/repo `AGENTS.md` and `CLAUDE.md` overlap Cursor `project` sources.
- * Only the actual pi agent dir `AGENTS.md` overlaps Cursor `user`; agent-dir `CLAUDE.md` is kept
- * because Cursor user rules use `~/.claude/CLAUDE.md`, not pi's agent dir path.
+ * Cursor local agents read rules only from a workspace-root ancestor walk
+ * (`.cursor/rules/**\/*.mdc`, `AGENTS.md`, and `CLAUDE.md` when third-party extensibility is on).
+ * Its `user` setting source contributes MCP, hooks, plugins, and home skill roots, but no
+ * agent-instruction markdown, so pi agent-dir files overlap Cursor only when that walk reaches them.
+ * An unknown `cwd` keeps the file: a duplicated rule costs tokens, a dropped rule changes behavior.
  */
 function classifyContextFileOverlap(
 	filePath: string,
 	agentDir: string = getAgentDir(),
+	cwd?: string,
 ): PiAgentsContextOverlap {
 	const base = getAgentsContextFileBaseName(filePath);
 	if (!CURSOR_OVERLAPPING_CONTEXT_BASE_NAMES.has(base)) return "none";
-	if (base === "agents.md" && isPiAgentDirAgentsMdPath(filePath, agentDir)) return "cursor-user-agents";
-	if (base === "claude.md" && isPiAgentDirClaudeMdPath(filePath, agentDir)) return "none";
+	if (isPiAgentDirContextMdPath(filePath, agentDir)) {
+		return cwd !== undefined && isPathAtOrAbove(agentDir, cwd) ? "cursor-project-rules" : "none";
+	}
 	return "cursor-project-rules";
 }
 
@@ -84,10 +91,9 @@ function shouldRemovePiAgentsContextFile(
 	file: PiAgentsContextFile,
 	settingSources: SettingSource[] | undefined,
 	agentDir?: string,
+	cwd?: string,
 ): boolean {
-	switch (classifyContextFileOverlap(file.path, agentDir)) {
-		case "cursor-user-agents":
-			return cursorSettingSourcesIncludes(settingSources, "user");
+	switch (classifyContextFileOverlap(file.path, agentDir, cwd)) {
 		case "cursor-project-rules":
 			return cursorSettingSourcesIncludes(settingSources, "project");
 		default:
@@ -100,11 +106,12 @@ function shouldSuppressPiAgentsContext(
 	contextFiles: readonly PiAgentsContextFile[],
 	settingSources: SettingSource[] | undefined,
 	agentDir?: string,
+	cwd?: string,
 ): boolean {
 	if (!isCursorModel(model)) return false;
 	if (parseEnvBoolean(process.env[CURSOR_PRESERVE_PI_AGENTS_MD_ENV], false)) return false;
 	if (contextFiles.length === 0) return false;
-	return contextFiles.some((file) => shouldRemovePiAgentsContextFile(file, settingSources, agentDir));
+	return contextFiles.some((file) => shouldRemovePiAgentsContextFile(file, settingSources, agentDir, cwd));
 }
 
 /** Exact pi `buildSystemPrompt()` serialization for one context file block. */
@@ -130,11 +137,12 @@ export function removePiAgentsContextFromSystemPrompt(
 	contextFiles: readonly PiAgentsContextFile[],
 	settingSources: SettingSource[] | undefined,
 	agentDir?: string,
+	cwd?: string,
 ): string {
 	const retainedContextFiles: PiAgentsContextFile[] = [];
 	let removedAny = false;
 	for (const file of contextFiles) {
-		if (shouldRemovePiAgentsContextFile(file, settingSources, agentDir)) {
+		if (shouldRemovePiAgentsContextFile(file, settingSources, agentDir, cwd)) {
 			removedAny = true;
 			continue;
 		}
@@ -165,8 +173,14 @@ export function resolveCursorFacingSystemPrompt(
 		settingSourcesRaw === undefined
 			? getEffectiveCursorSettingSources()
 			: resolveCursorSettingSources(settingSourcesRaw);
-	if (!shouldSuppressPiAgentsContext(model, contextFiles, settingSources, agentDir)) {
+	if (!shouldSuppressPiAgentsContext(model, contextFiles, settingSources, agentDir, systemPromptOptions.cwd)) {
 		return systemPrompt;
 	}
-	return removePiAgentsContextFromSystemPrompt(systemPrompt, contextFiles, settingSources, agentDir);
+	return removePiAgentsContextFromSystemPrompt(
+		systemPrompt,
+		contextFiles,
+		settingSources,
+		agentDir,
+		systemPromptOptions.cwd,
+	);
 }

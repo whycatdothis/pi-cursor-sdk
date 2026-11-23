@@ -45,35 +45,45 @@ beforeEach(() => {
 
 describe("installed Pi context deduplication", () => {
 	it.each([
-		[GLOBAL_AGENTS_PATH, "all", DEFAULT_AGENT_DIR, true],
-		[GLOBAL_AGENTS_PATH, "user", DEFAULT_AGENT_DIR, true],
-		[GLOBAL_AGENTS_PATH, "project", DEFAULT_AGENT_DIR, false],
-		[PROJECT_AGENTS_PATH, "all", DEFAULT_AGENT_DIR, true],
-		[PROJECT_AGENTS_PATH, "project", DEFAULT_AGENT_DIR, true],
-		[PROJECT_AGENTS_PATH, "user", DEFAULT_AGENT_DIR, false],
-		[PROJECT_CLAUDE_PATH, "all", DEFAULT_AGENT_DIR, true],
-		[PROJECT_CLAUDE_PATH, "project", DEFAULT_AGENT_DIR, true],
-		[PROJECT_CLAUDE_PATH, "user", DEFAULT_AGENT_DIR, false],
-		[GLOBAL_CLAUDE_PATH, "all", DEFAULT_AGENT_DIR, false],
-		[`${CUSTOM_AGENT_DIR}/AGENTS.md`, "user", CUSTOM_AGENT_DIR, true],
-		[`${CUSTOM_AGENT_DIR}/AGENTS.md`, "project", CUSTOM_AGENT_DIR, false],
-		[`${CUSTOM_AGENT_DIR}/CLAUDE.md`, "all", CUSTOM_AGENT_DIR, false],
-		[`${CUSTOM_AGENT_DIR}/projects/foo/AGENTS.md`, "project", CUSTOM_AGENT_DIR, true],
-		[`${CUSTOM_AGENT_DIR}/projects/foo/AGENTS.md`, "user", CUSTOM_AGENT_DIR, false],
-		[GLOBAL_AGENTS_PATH, "project", CUSTOM_AGENT_DIR, true],
-		[GLOBAL_AGENTS_PATH, "user", CUSTOM_AGENT_DIR, false],
-		[NESTED_UNDER_AGENT_AGENTS_PATH, "project", DEFAULT_AGENT_DIR, true],
-		[NESTED_UNDER_AGENT_AGENTS_PATH, "user", DEFAULT_AGENT_DIR, false],
-		[NESTED_UNDER_AGENT_CLAUDE_PATH, "project", DEFAULT_AGENT_DIR, true],
-		[NESTED_UNDER_AGENT_CLAUDE_PATH, "user", DEFAULT_AGENT_DIR, false],
-		["/repo/AGENTS.MD", "all", DEFAULT_AGENT_DIR, true],
-		["/repo/CLAUDE.MD", "all", DEFAULT_AGENT_DIR, true],
-	] as const)("deduplicates path=%s sources=%s agentDir=%s (remove=%s)", (path, sources, agentDir, remove) => {
+		// Cursor's workspace-root walk never reaches the pi agent dir for these cwds.
+		[GLOBAL_AGENTS_PATH, "all", DEFAULT_AGENT_DIR, "/repo", false],
+		[GLOBAL_AGENTS_PATH, "user", DEFAULT_AGENT_DIR, "/repo", false],
+		[GLOBAL_AGENTS_PATH, "project", DEFAULT_AGENT_DIR, "/repo", false],
+		[PROJECT_AGENTS_PATH, "all", DEFAULT_AGENT_DIR, "/repo", true],
+		[PROJECT_AGENTS_PATH, "project", DEFAULT_AGENT_DIR, "/repo", true],
+		[PROJECT_AGENTS_PATH, "user", DEFAULT_AGENT_DIR, "/repo", false],
+		[PROJECT_CLAUDE_PATH, "all", DEFAULT_AGENT_DIR, "/repo", true],
+		[PROJECT_CLAUDE_PATH, "project", DEFAULT_AGENT_DIR, "/repo", true],
+		[PROJECT_CLAUDE_PATH, "user", DEFAULT_AGENT_DIR, "/repo", false],
+		[GLOBAL_CLAUDE_PATH, "all", DEFAULT_AGENT_DIR, "/repo", false],
+		[`${CUSTOM_AGENT_DIR}/AGENTS.md`, "user", CUSTOM_AGENT_DIR, "/repo", false],
+		[`${CUSTOM_AGENT_DIR}/AGENTS.md`, "project", CUSTOM_AGENT_DIR, "/repo", false],
+		[`${CUSTOM_AGENT_DIR}/CLAUDE.md`, "all", CUSTOM_AGENT_DIR, "/repo", false],
+		// A file nested under the agent dir is not that dir's AGENTS.md, so it stays a project file.
+		[`${CUSTOM_AGENT_DIR}/projects/foo/AGENTS.md`, "project", CUSTOM_AGENT_DIR, "/repo", true],
+		[`${CUSTOM_AGENT_DIR}/projects/foo/AGENTS.md`, "user", CUSTOM_AGENT_DIR, "/repo", false],
+		[GLOBAL_AGENTS_PATH, "project", CUSTOM_AGENT_DIR, "/repo", true],
+		[GLOBAL_AGENTS_PATH, "user", CUSTOM_AGENT_DIR, "/repo", false],
+		[NESTED_UNDER_AGENT_AGENTS_PATH, "project", DEFAULT_AGENT_DIR, "/repo", true],
+		[NESTED_UNDER_AGENT_AGENTS_PATH, "user", DEFAULT_AGENT_DIR, "/repo", false],
+		[NESTED_UNDER_AGENT_CLAUDE_PATH, "project", DEFAULT_AGENT_DIR, "/repo", true],
+		[NESTED_UNDER_AGENT_CLAUDE_PATH, "user", DEFAULT_AGENT_DIR, "/repo", false],
+		["/repo/AGENTS.MD", "all", DEFAULT_AGENT_DIR, "/repo", true],
+		["/repo/CLAUDE.MD", "all", DEFAULT_AGENT_DIR, "/repo", true],
+		// When the agent dir IS the workspace root or one of its ancestors, Cursor reads that file.
+		[GLOBAL_AGENTS_PATH, "all", DEFAULT_AGENT_DIR, DEFAULT_AGENT_DIR, true],
+		[GLOBAL_AGENTS_PATH, "project", DEFAULT_AGENT_DIR, DEFAULT_AGENT_DIR, true],
+		[GLOBAL_AGENTS_PATH, "all", DEFAULT_AGENT_DIR, `${DEFAULT_AGENT_DIR}/work`, true],
+		[GLOBAL_AGENTS_PATH, "project", CUSTOM_AGENT_DIR, `${CUSTOM_AGENT_DIR}/nested`, true],
+		// `user` alone loads no agent-instruction markdown, so it never justifies removal.
+		[GLOBAL_AGENTS_PATH, "user", DEFAULT_AGENT_DIR, DEFAULT_AGENT_DIR, false],
+		[GLOBAL_AGENTS_PATH, "user", CUSTOM_AGENT_DIR, `${CUSTOM_AGENT_DIR}/nested`, false],
+	] as const)("deduplicates path=%s sources=%s agentDir=%s cwd=%s (remove=%s)", (path, sources, agentDir, cwd, remove) => {
 		const files = [
 			{ path, content: "RULE_TO_CHECK" },
 			{ path: "/repo/NOTES.md", content: "NEIGHBOR_TO_PRESERVE" },
 		];
-		const options = makeSystemPromptOptions(files);
+		const options = makeSystemPromptOptions(files, cwd);
 		const prompt = loadInstalledPiBuildSystemPrompt()(options);
 		expect(prompt).toContain("RULE_TO_CHECK");
 		const resolved = resolveCursorFacingSystemPrompt(prompt, makeModel("composer-2.5"), options, sources, agentDir);
@@ -152,7 +162,7 @@ describe("resolveCursorFacingSystemPrompt", () => {
 		).toBe(prompt);
 	});
 
-	it("removes project AGENTS.md and CLAUDE.md for project,user sources", () => {
+	it("keeps project AGENTS.md and CLAUDE.md but preserves the pi agent dir AGENTS.md for project,user sources", () => {
 		const prompt = buildPiSystemPromptWithContextFiles([GLOBAL_FILE, PROJECT_FILE, PROJECT_CLAUDE_FILE]);
 		const resolved = resolveCursorFacingSystemPrompt(
 			prompt,
@@ -162,7 +172,23 @@ describe("resolveCursorFacingSystemPrompt", () => {
 		);
 		expect(resolved).not.toContain("Project guidance");
 		expect(resolved).not.toContain("Project claude guidance");
-		expect(resolved).not.toContain("Global guidance");
+		expect(resolved).toContain("Global guidance");
+	});
+
+	it("keeps the pi agent dir AGENTS.md because the Cursor user source loads no agent instructions", () => {
+		const options = makeSystemPromptOptions([GLOBAL_FILE]);
+		const prompt = buildPiSystemPromptWithContextFiles([GLOBAL_FILE]);
+		expect(resolveCursorFacingSystemPrompt(prompt, cursorModel, options, "user", DEFAULT_AGENT_DIR)).toContain(
+			"Global guidance",
+		);
+	});
+
+	it("removes the pi agent dir AGENTS.md when Cursor's workspace-root walk reaches it", () => {
+		const options = makeSystemPromptOptions([GLOBAL_FILE], `${DEFAULT_AGENT_DIR}/work`);
+		const prompt = buildPiSystemPromptWithContextFiles([GLOBAL_FILE]);
+		expect(
+			resolveCursorFacingSystemPrompt(prompt, cursorModel, options, "project", DEFAULT_AGENT_DIR),
+		).not.toContain("Global guidance");
 	});
 
 	it("honors PI_CURSOR_PRESERVE_PI_AGENTS_MD=1", () => {
