@@ -52,7 +52,7 @@ function makeBridgeRun(id: string, pendingPiToolCallIds: string[] = []): CursorP
 	return {
 		id,
 		enabled: true,
-		snapshot: { tools: [], mcpToolNameToPiToolName: new Map(), piToolNameToMcpToolName: new Map() },
+		snapshot: { tools: [], codemodeNamespaces: [], mcpToolNameToPiToolName: new Map(), piToolNameToMcpToolName: new Map() },
 		takeQueuedToolRequests: vi.fn(() => []),
 		resolveToolResults: vi.fn().mockResolvedValue(undefined),
 		resolveToolResultsFromContext: vi.fn().mockResolvedValue(undefined),

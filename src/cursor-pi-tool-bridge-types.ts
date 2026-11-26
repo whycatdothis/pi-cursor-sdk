@@ -31,8 +31,16 @@ export interface CursorPiBridgeToolDefinition {
 	sourceInfo: ToolInfo["sourceInfo"];
 }
 
+/** An MCP tool namespace reachable only from codemode scripts, with its summary for manifest display. */
+export interface CursorPiCodemodeNamespace {
+	name: string;
+	description?: string;
+}
+
 export interface CursorPiToolBridgeSnapshot {
 	tools: CursorPiBridgeToolDefinition[];
+	/** Namespaces of codemode/deferred-exposure tools (e.g. MCP servers), never exposed as pi__* tools. */
+	codemodeNamespaces: readonly CursorPiCodemodeNamespace[];
 	mcpToolNameToPiToolName: ReadonlyMap<string, string>;
 	piToolNameToMcpToolName: ReadonlyMap<string, string>;
 }

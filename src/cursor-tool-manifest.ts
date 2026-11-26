@@ -42,6 +42,14 @@ export function buildCursorToolManifestText(options: {
 			const names = [...bridgeTools.map((tool) => tool.mcpToolName)].sort().join(", ");
 			lines.push(`- Pi bridge: call exposed pi__* MCP names (${names}); pi shows real pi names.`);
 		}
+		const codemodeNamespaces = piBridgeEnabled ? (options.bridgeSnapshot?.codemodeNamespaces ?? []) : [];
+		if (codemodeNamespaces.length > 0 && bridgeTools.some((tool) => tool.piToolName === "codemode")) {
+			const exampleToolName = `${codemodeNamespaces[0].name}__<tool>`;
+			const listing = codemodeNamespaces.map((namespace) => (namespace.description ? `${namespace.name} — ${namespace.description}` : namespace.name)).join("; ");
+			lines.push(
+				`- Pi codemode-only MCP namespaces (not exposed as tools; call them inside pi__codemode scripts as tools.${exampleToolName}(...), or find their tools with await searchTools("<keyword>")): ${listing}`,
+			);
+		}
 	}
 	lines.push("- Not callable: cursor-replay-* IDs, pi history names, transcript labels.");
 	return lines.join("\n");

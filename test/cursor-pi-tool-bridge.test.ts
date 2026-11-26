@@ -317,6 +317,89 @@ describe("cursor pi tool bridge flags and snapshots", () => {
 		expect(snapshot.tools[1].mcpToolName).toMatch(/^pi__tool_one__[a-f0-9]{8}$/);
 		expect(new Set(snapshot.tools.map((tool) => tool.mcpToolName)).size).toBe(2);
 	});
+
+	it("collects codemode-only namespaces from non-direct MCP tools", () => {
+		const tools = [
+			createToolInfo("codemode"),
+			{
+				...createToolInfo("mcp__Toolbox__glean_search"),
+				exposure: "codemode" as const,
+				namespace: { name: "mcp__Toolbox", description: "Booking Toolbox: Glean, Grafana" },
+			},
+			// Second tool of the same namespace does not overwrite the first description.
+			{ ...createToolInfo("mcp__Toolbox__flog_errors"), exposure: "codemode" as const, namespace: { name: "mcp__Toolbox" } },
+			{
+				...createToolInfo("mcp__context7__resolve_library_id"),
+				exposure: "deferred" as const,
+				namespace: { name: "mcp__context7", instructions: "Use this server to fetch library docs.\nSecond line is dropped." },
+			},
+			{ ...createToolInfo("mcp__hidden__x"), exposure: "hidden" as const, namespace: { name: "mcp__hidden" } },
+			{ ...createToolInfo("mcp__direct__x"), exposure: "direct" as const, namespace: { name: "mcp__direct" } },
+		];
+		const pi = createBridgePiHarness({ active: ["codemode"], tools });
+
+		const snapshot = buildCursorPiToolBridgeSnapshot(pi);
+
+		expect(snapshot.codemodeNamespaces).toEqual([
+			{ name: "mcp__Toolbox", description: "Booking Toolbox: Glean, Grafana" },
+			{ name: "mcp__context7", description: "Use this server to fetch library docs." },
+		]);
+	});
+
+	it("appends namespace discovery guidelines only to the bridged codemode tool and only when namespaces exist", () => {
+		const withNamespaces = buildCursorPiToolBridgeSnapshot(
+			createBridgePiHarness({
+				active: ["codemode", "web_search"],
+				tools: [
+					createTestToolInfo("codemode", Type.Object({}), "Run JavaScript", ["existing guideline"]),
+					createTestToolInfo("web_search"),
+					{
+						...createTestToolInfo("mcp__Toolbox__glean_search"),
+						exposure: "codemode" as const,
+						namespace: { name: "mcp__Toolbox", description: "Booking Toolbox" },
+					},
+				],
+			}),
+		);
+
+		const codemode = withNamespaces.tools.find((tool) => tool.piToolName === "codemode");
+		expect(codemode?.promptGuidelines).toEqual([
+			"existing guideline",
+			'MCP namespace tools (mcp__<server>__<tool>) appear in no tool list and run only inside codemode scripts; find them with await searchTools("<keyword>") (e.g. "glean"), then call tools.mcp__<server>__<tool>(...).',
+		]);
+		const webSearch = withNamespaces.tools.find((tool) => tool.piToolName === "web_search");
+		expect(webSearch?.promptGuidelines).toBeUndefined();
+
+		const withoutNamespaces = buildCursorPiToolBridgeSnapshot(
+			createBridgePiHarness({
+				active: ["codemode"],
+				tools: [createTestToolInfo("codemode", Type.Object({}), "Run JavaScript", ["existing guideline"])],
+			}),
+		);
+		expect(withoutNamespaces.tools[0].promptGuidelines).toEqual(["existing guideline"]);
+	});
+
+	it("changes the bridge surface signature when the codemode namespace set changes", () => {
+		const makePi = (namespace?: { name: string; description?: string }) =>
+			createBridgePiHarness({
+				active: ["codemode"],
+				tools: [
+					createTestToolInfo("codemode", Type.Object({}), "Run JavaScript"),
+					...(namespace
+						? [{ ...createTestToolInfo(`mcp__x__${namespace.name}`), exposure: "codemode" as const, namespace }]
+						: []),
+				],
+			});
+		const signatureWithout = buildCursorPiToolBridgeSurfaceSignature(buildCursorPiToolBridgeSnapshot(makePi()));
+		const signatureWith = buildCursorPiToolBridgeSurfaceSignature(
+			buildCursorPiToolBridgeSnapshot(makePi({ name: "mcp__Toolbox", description: "Booking Toolbox" })),
+		);
+		const signatureWithOther = buildCursorPiToolBridgeSurfaceSignature(
+			buildCursorPiToolBridgeSnapshot(makePi({ name: "mcp__context7" })),
+		);
+		expect(signatureWith).not.toBe(signatureWithout);
+		expect(signatureWith).not.toBe(signatureWithOther);
+	});
 });
 
 describe("cursor pi tool bridge loopback MCP lifecycle", () => {
