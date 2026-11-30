@@ -50,6 +50,15 @@ export function watchCursorLocalRunTerminalError(store: LocalAgentStore, run: Ru
 	if (run.status === "running") watchedRunsByStore.get(store)?.set(run.id, run);
 }
 
+/**
+ * Records a caller-detected terminal failure (e.g. the stream-stall watchdog) so that the
+ * forced cancel it triggers surfaces from wait() as an "error" outcome, not a user-looking
+ * "cancelled" one. Set before cancel(); ignored when the run already reached a real status.
+ */
+export function markCursorLocalRunTerminalError(run: Run, error: RunError): void {
+	terminalErrors.set(run, error);
+}
+
 /** Restores the SDK failure that terminal-error cancellation turned into a "cancelled" wait result. */
 export function resolveCursorLocalRunTerminalError(run: Run, waitResult: RunResult, callerAborted: boolean): RunResult {
 	const terminalError = terminalErrors.get(run);

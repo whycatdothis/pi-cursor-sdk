@@ -5,6 +5,11 @@ import { cursorLiveRuns } from "./cursor-provider-live-run-drain.js";
 import { consumeCursorLocalForceOverride } from "./cursor-runtime-state.js";
 import { recordCursorSessionAgentLineage } from "./cursor-session-agent-lineage.js";
 import { watchCursorLocalRunTerminalError } from "./cursor-local-run-terminal-error.js";
+import {
+	CursorStreamStallError,
+	resolveCursorStreamStallTimeoutMs,
+	startCursorStreamStallWatchdog,
+} from "./cursor-stream-stall-watchdog.js";
 import type { installCursorSdkProcessErrorGuard } from "./cursor-sdk-process-error-guard.js";
 import type {
 	CursorProviderTurnRunnerParams,
@@ -54,6 +59,27 @@ export async function sendCursorProviderTurn(sendParams: SendCursorProviderTurnP
 	const { agent, cwd, payload, meta, runtime } = prepared;
 	const { turnCoordinator, liveRun } = runtime;
 
+	// Bounds the send-to-first-stream-event window: agent-core's stall detector only
+	// watches its model transport, so a run wedged before that point emits nothing
+	// and would otherwise hang run.wait() forever. First delta/step disarms it.
+	const stallTimeoutMs = prepared.runtimeTarget === "local" ? resolveCursorStreamStallTimeoutMs() : 0;
+	let stallReject: ((error: CursorStreamStallError) => void) | undefined;
+	const stallPromise = new Promise<never>((_, reject) => {
+		stallReject = reject;
+	});
+	let sdkRunHandle: (typeof runtime)["sdkRun"];
+	const stallWatchdog = stallTimeoutMs > 0
+		? startCursorStreamStallWatchdog({
+				timeoutMs: stallTimeoutMs,
+				getRun: () => sdkRunHandle ?? runtime.sdkRun,
+				onStallBeforeRun: (error) => stallReject?.(error),
+				debugRecorder: sdkEventDebug,
+			})
+		: undefined;
+	// A rejected stallPromise with no consumer once the send wins the race must not
+	// surface as an unhandled rejection.
+	stallPromise.catch(() => {});
+
 	// The signal is the only cancellation authority. SDK sends take no signal, so until
 	// `agent.send()` returns a handle an abort can stop only bridge work.
 	const cancelSend = (): Promise<void> | undefined => {
@@ -62,6 +88,7 @@ export async function sendCursorProviderTurn(sendParams: SendCursorProviderTurnP
 		return runtime.sdkRun?.cancel().catch(() => {});
 	};
 	const onAbort = () => {
+		stallWatchdog?.dispose();
 		void cancelSend();
 	};
 	const abortRegistration = signal
@@ -100,6 +127,7 @@ export async function sendCursorProviderTurn(sendParams: SendCursorProviderTurnP
 			mode: meta.agentMode,
 			model: meta.modelSelection,
 			onDelta: (args) => {
+				stallWatchdog?.noteProgress();
 				if (args.update.type === "turn-ended") {
 					try {
 						prepared.usage.observeRawTurn(args.update.usage);
@@ -111,6 +139,7 @@ export async function sendCursorProviderTurn(sendParams: SendCursorProviderTurnP
 				turnCoordinator.handleDelta(args.update);
 			},
 			onStep: (args) => {
+				stallWatchdog?.noteProgress();
 				recordDebug(() => sdkEventDebug?.recordOnStep(args.step));
 				turnCoordinator.handleStep(args.step);
 			},
@@ -124,7 +153,29 @@ export async function sendCursorProviderTurn(sendParams: SendCursorProviderTurnP
 		if (prepared.runtimeTarget === "local" && prepared.execution === "conversation") {
 			recordCursorSessionAgentLineage(agent.agentId, params.scope.scopeKey);
 		}
-		const run = await runPromise;
+		// If the stall watchdog fires before the send resolves, fail the turn and
+		// best-effort cancel the late run instead of waiting on a wedged send forever.
+		runPromise.then(
+			(lateRun) => {
+				if (stallWatchdog?.fired && lateRun.status === "running") lateRun.cancel().catch(() => {});
+			},
+			() => {},
+		);
+		const run = await Promise.race([runPromise, stallPromise]);
+		sdkRunHandle = run;
+		if (stallWatchdog) {
+			// onDidChangeStatus is part of the SDK Run contract, but stay safe against
+			// partial run implementations; a terminal status at attach disarms directly.
+			if (typeof run.onDidChangeStatus === "function") {
+				let unsubscribe: (() => void) | undefined;
+				unsubscribe = run.onDidChangeStatus((status) => {
+					if (status === "running") return;
+					stallWatchdog.dispose();
+					unsubscribe?.();
+				});
+			}
+			if (run.status !== "running") stallWatchdog.dispose();
+		}
 		if (prepared.runtimeTarget === "local") watchCursorLocalRunTerminalError(prepared.store, run);
 		// The one attachment, before any further await: abort, accounting and live-run release all reach this run.
 		runtime.sdkRun = run;
@@ -162,6 +213,11 @@ export async function sendCursorProviderTurn(sendParams: SendCursorProviderTurnP
 		};
 	} finally {
 		// The caller owns the registration only after a successful handoff.
-		if (!completed) abortRegistration?.release();
+		if (!completed) {
+			abortRegistration?.release();
+			// A send rejection or early abort throw must not leave the watchdog's
+			// timer alive to record a spurious stall long after the turn failed.
+			stallWatchdog?.dispose();
+		}
 	}
 }

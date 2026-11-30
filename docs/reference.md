@@ -589,6 +589,10 @@ PI_CURSOR_PI_TOOL_BRIDGE_HOST=localhost PI_CURSOR_PI_TOOL_BRIDGE_PORT=8000-8009 
 PI_CURSOR_MCP_CONNECT_TIMEOUT_SECONDS=5 pi --model cursor/grok-4.6
 PI_CURSOR_MCP_CONNECT_TIMEOUT_MS=5000 pi --model cursor/grok-4.6
 
+# Cancel a local run that emits no stream event within the window (default 120s; 0 disables).
+PI_CURSOR_STREAM_STALL_TIMEOUT_SECONDS=300 pi --model cursor/grok-4.6
+PI_CURSOR_STREAM_STALL_TIMEOUT_MS=300000 pi --model cursor/grok-4.6
+
 # Force Cursor SDK local-agent backend streams to HTTP/1.1/SSE instead of HTTP/2.
 env 'PI_CURSOR_HTTP_1_1=true' pi --model cursor/grok-4.6
 # Or toggle it inside an interactive Cursor session.
@@ -780,6 +784,16 @@ PI_CURSOR_SETTING_SOURCES=project,plugins,team pi --model cursor/grok-4.6
 Or fix/disable the slow MCP server in Cursor settings. Maintainer timing probe: `npm run debug:mcp-coldstart`.
 
 On high-latency networks, loading the `plugins` and `team` setting sources can also add seconds to the first send even without MCP servers; if you do not need them, narrow loading with `PI_CURSOR_SETTING_SOURCES=user,project`. The SDK's model-validation `GET /v1/models` is skipped when the fresh [model catalog cache](#model-catalog-cache) contains the selected model.
+
+### A Cursor turn produces no output and never finishes
+
+The Cursor agent runtime has its own stall detector, but it only watches the model HTTP transport. A local run wedged before that request starts (turn scheduling behind a previous run, MCP/plugin initialization) emits zero stream events and otherwise leaves the turn pending forever. pi-cursor-sdk arms a no-progress watchdog on every local send: if no stream event arrives within **120 seconds** of `agent.send()`, it cancels the run and fails the turn with `Cursor SDK run produced no stream events within 120s; the run was cancelled as unresponsive. Retry the prompt.` Retrying starts a fresh run; any stream event (text, thinking, tool activity) disarms the watchdog, so long tool executions are unaffected. Tune or disable it with:
+
+```bash
+PI_CURSOR_STREAM_STALL_TIMEOUT_SECONDS=300 pi --model cursor/grok-4.6
+PI_CURSOR_STREAM_STALL_TIMEOUT_MS=300000 pi --model cursor/grok-4.6
+PI_CURSOR_STREAM_STALL_TIMEOUT_MS=0 pi --model cursor/grok-4.6 # disable
+```
 
 ### A Cursor MCP tool times out
 
