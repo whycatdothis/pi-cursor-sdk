@@ -589,7 +589,8 @@ PI_CURSOR_PI_TOOL_BRIDGE_HOST=localhost PI_CURSOR_PI_TOOL_BRIDGE_PORT=8000-8009 
 PI_CURSOR_MCP_CONNECT_TIMEOUT_SECONDS=5 pi --model cursor/grok-4.6
 PI_CURSOR_MCP_CONNECT_TIMEOUT_MS=5000 pi --model cursor/grok-4.6
 
-# Cancel a local run that emits no stream event within the window (default 120s; 0 disables).
+# Cancel a local run that emits no stream event within the window (default 60s for an
+# agent's first send in this process, 30s once that agent has streamed; 0 disables).
 PI_CURSOR_STREAM_STALL_TIMEOUT_SECONDS=300 pi --model cursor/grok-4.6
 PI_CURSOR_STREAM_STALL_TIMEOUT_MS=300000 pi --model cursor/grok-4.6
 
@@ -787,7 +788,7 @@ On high-latency networks, loading the `plugins` and `team` setting sources can a
 
 ### A Cursor turn produces no output and never finishes
 
-The Cursor agent runtime has its own stall detector, but it only watches the model HTTP transport. A local run wedged before that request starts (turn scheduling behind a previous run, MCP/plugin initialization) emits zero stream events and otherwise leaves the turn pending forever. pi-cursor-sdk arms a no-progress watchdog on every local send: if no stream event arrives within **120 seconds** of `agent.send()`, it cancels the run and fails the turn with `Cursor SDK run produced no stream events within 120s; the run was cancelled as unresponsive. Retry the prompt.` Retrying starts a fresh run; any stream event (text, thinking, tool activity) disarms the watchdog, so long tool executions are unaffected. Tune or disable it with:
+The Cursor agent runtime has its own stall detector, but it only watches the model HTTP transport. A local run wedged before that request starts (turn scheduling behind a previous run, MCP/plugin initialization) emits zero stream events and otherwise leaves the turn pending forever. pi-cursor-sdk arms a no-progress watchdog on every local send: if no stream event arrives within **60 seconds** of `agent.send()` for an agent's first send in this process (**30 seconds** once that agent has produced a stream event), it cancels the run and fails the turn with `Cursor SDK run produced no stream events within 60s; the run was cancelled as unresponsive. Retry the prompt.` Retrying starts a fresh run; any stream event (text, thinking, tool activity) disarms the watchdog, so long tool executions are unaffected. Tune or disable it with (an explicit override applies to both windows):
 
 ```bash
 PI_CURSOR_STREAM_STALL_TIMEOUT_SECONDS=300 pi --model cursor/grok-4.6

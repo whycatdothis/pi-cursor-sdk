@@ -17,6 +17,7 @@ import {
 } from "./cursor-session-agent-resume.js";
 import type { CursorSdkEventDebugRecorder } from "./cursor-sdk-event-debug.js";
 import { loadCursorSdk, type CursorSdkModule } from "./cursor-sdk-runtime.js";
+import { clearCursorStreamStallWarmAgent } from "./cursor-stream-stall-watchdog.js";
 import {
 	cursorSessionStoreIdentitiesEqual,
 	openCursorSessionStore,
@@ -283,6 +284,9 @@ function buildSessionAgentPoolKey(scopeKey: string, params: SessionCursorAgentCr
 }
 
 async function disposeSessionAgentInstance(instance: SessionCursorAgentInstance, options?: { deadTransport?: boolean }): Promise<void> {
+	// A later resume of this agent id re-pays cold executor init, so its stall
+	// watchdog must get the first-send window again.
+	clearCursorStreamStallWarmAgent(instance.agent.agentId);
 	instance.bridgeRun?.cancel("Cursor session agent disposed");
 	try {
 		await instance.bridgeRun?.dispose();

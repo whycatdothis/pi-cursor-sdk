@@ -7,7 +7,7 @@ import { recordCursorSessionAgentLineage } from "./cursor-session-agent-lineage.
 import { watchCursorLocalRunTerminalError } from "./cursor-local-run-terminal-error.js";
 import {
 	CursorStreamStallError,
-	resolveCursorStreamStallTimeoutMs,
+	resolveCursorStreamStallTimeoutMsForAgent,
 	startCursorStreamStallWatchdog,
 } from "./cursor-stream-stall-watchdog.js";
 import type { installCursorSdkProcessErrorGuard } from "./cursor-sdk-process-error-guard.js";
@@ -62,7 +62,13 @@ export async function sendCursorProviderTurn(sendParams: SendCursorProviderTurnP
 	// Bounds the send-to-first-stream-event window: agent-core's stall detector only
 	// watches its model transport, so a run wedged before that point emits nothing
 	// and would otherwise hang run.wait() forever. First delta/step disarms it.
-	const stallTimeoutMs = prepared.runtimeTarget === "local" ? resolveCursorStreamStallTimeoutMs() : 0;
+	// An agent that already streamed in this process gets the shorter window.
+	const stallAgentId = prepared.runtimeTarget === "local" && typeof agent.agentId === "string" && agent.agentId.length > 0
+		? agent.agentId
+		: undefined;
+	const stallTimeoutMs = prepared.runtimeTarget === "local"
+		? resolveCursorStreamStallTimeoutMsForAgent(stallAgentId)
+		: 0;
 	let stallReject: ((error: CursorStreamStallError) => void) | undefined;
 	const stallPromise = new Promise<never>((_, reject) => {
 		stallReject = reject;
@@ -71,6 +77,7 @@ export async function sendCursorProviderTurn(sendParams: SendCursorProviderTurnP
 	const stallWatchdog = stallTimeoutMs > 0
 		? startCursorStreamStallWatchdog({
 				timeoutMs: stallTimeoutMs,
+				agentId: stallAgentId,
 				getRun: () => sdkRunHandle ?? runtime.sdkRun,
 				onStallBeforeRun: (error) => stallReject?.(error),
 				debugRecorder: sdkEventDebug,
