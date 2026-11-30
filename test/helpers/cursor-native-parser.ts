@@ -11,7 +11,9 @@ export function loadInstalledCursorParsers(sdkEntry: string) {
 	const end = source.indexOf(',"./src/agent/run-interaction-accumulator.ts"(');
 	const start = source.indexOf(`"${names[0]}"(`);
 	if (start < 0 || end <= start) throw new Error("Installed SDK vendor loader contract changed");
-	const factories = runInNewContext(`({${source.slice(start, end)}})`, { process });
+	// 1.5.x (Bun bundle) factories reference the file-scope __filename polyfill
+	// binding `r`; supply the evaluated chunk filename, matching the bundle.
+	const factories = runInNewContext(`({${source.slice(start, end)}})`, { process, r: sdkEntry });
 	const cache: Record<string, any> = {};
 	const webpackRequire = Object.assign((name: string): any => {
 		if (name.startsWith("node:")) return require(name);

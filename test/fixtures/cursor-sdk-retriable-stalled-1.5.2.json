@@ -1,11 +1,11 @@
 {
   "provenance": {
     "sdkPackage": "@cursor/sdk",
-    "sdkVersion": "1.0.40",
-    "verified": "2026-10-23T00:33:20.884454+00:00",
-    "sourceFile": "node_modules/@cursor/sdk/dist/esm/331.js",
-    "sourceSha256": "a882529bd0ff4d80967be919f777e62adcfefbd5c8c975106fc5b29b38f48bdf",
-    "method": "Executed installed local-executor stall factory and its installed retry helpers/private error classes via installedCursorModuleDeclarations; undefined, zero, one and two transport retries. No Agent/send or backend call. VM coordinates are harness-relative, not original bundle coordinates. Retained 1.0.37 expected branches revalidated unchanged against installed 1.0.40; original fixture preserved."
+    "sdkVersion": "1.5.2",
+    "verified": "2026-11-30T07:07:17.281Z",
+    "sourceFile": "node_modules/@cursor/sdk/dist/esm/544.js",
+    "sourceSha256": "08a7e086da3b8582dc410dbaf6ebd605efcd1f699437e750c945497b1ac63711",
+    "method": "Executed installed local-executor stall factory and its installed retry helpers/private error classes via the capture port of installedCursorModuleDeclarations; undefined, zero, one and two transport retries. No Agent/send or backend call. VM coordinates are harness-relative, not original bundle coordinates."
   },
   "branches": [
     {

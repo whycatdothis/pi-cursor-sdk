@@ -21,7 +21,7 @@ function descendants(node: ts.Node, predicate: (node: ts.Node) => boolean): ts.N
 
 describe("installed SDK background rules/skills lifecycle contract", () => {
 	it("starts detached completion work, registers watchers and does not join loads on disposal", async () => {
-		expect(readInstalledPackageVersion("@cursor/sdk")).toBe("1.0.40");
+		expect(readInstalledPackageVersion("@cursor/sdk")).toBe("1.5.2");
 		const modules = await installedCursorModules();
 		const source = modules.factorySource("./src/agent/local-executor.ts");
 		const ast = ts.createSourceFile("local-executor.js", `(${source})`, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
@@ -68,7 +68,8 @@ describe("installed SDK background rules/skills lifecycle contract", () => {
 			const sdk = await bindSdk(false);
 			const completed: string[] = [];
 			const LocalRules = runInNewContext(`(class { ${ctor.getText(ast)} ${method(local, "dispose").getText(ast)} })`, {
-				performance, [logger]: { info: (_ctx: unknown, message: string) => { completed.push(message); sdk.completion(message); } },
+				// 1.5.x defaults a platform parameter from process.platform in the constructor.
+				performance, process, [logger]: { info: (_ctx: unknown, message: string) => { completed.push(message); sdk.completion(message); } },
 				[home]: { homedir: () => "/unused" }, [nested]: class {},
 			}) as new (...args: unknown[]) => { _rules: Promise<unknown>; dispose(): void };
 			let resolveLoad!: (rules: unknown[]) => void;

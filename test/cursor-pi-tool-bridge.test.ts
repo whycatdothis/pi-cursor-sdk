@@ -1461,19 +1461,27 @@ describe("cursor pi tool bridge URL host and port", () => {
 
 	it("pins the installed SDK whole-URL MCP policy matcher without minifier IDs", async () => {
 		const modules = await installedCursorModules();
-		const predicates = Object.values(modules("../mcp-core/dist/index.js")).filter((value) =>
-			typeof value === "function" && value.toString().includes("disableAll") && value.toString().includes("allowedMcpServers"));
-		expect(predicates).toHaveLength(1);
-		const allowed = predicates[0] as (server: { url: string }, config: {
-			allowedMcpServers: Array<{ serverUrl: string }>;
-			allowUserOverrideMcpServers: boolean;
-		}) => boolean;
-		const config = { allowedMcpServers: [{ serverUrl: "http://localhost:800*/mcp" }], allowUserOverrideMcpServers: false };
+		// SDK1.5.2 moved the matcher from mcp-core/dist/index.js into
+		// mcp-core/dist/transport/mcp-url-utils.js and inlined the (server, config)
+		// policy predicate into the local executor, so select the exported
+		// URL-pattern matcher by behavior: it is the only export that matches a
+		// port glob, normalizes URL case, and honors the "*" match-all.
+		type Matcher = (pattern: string, url: string) => boolean;
+		const vector: Array<[string, string]> = [
+			["http://localhost:800*/mcp", "http://localhost:8000/cursor-pi-tool-bridge/non-secret-fixture/mcp"],
+			["http://localhost:8000/mcp", "http://LOCALHOST:8000/mcp"],
+			["*", "http://anything.example/x"],
+		];
+		const matchers = Object.values(modules("/mcp-url-utils.js")).filter((value): value is Matcher =>
+			typeof value === "function"
+			&& vector.every(([pattern, url]) => (value as Matcher)(pattern, url) === true));
+		expect(matchers).toHaveLength(1);
+		const matches = matchers[0];
 		for (const [host, port, expected] of [
 			["localhost", 8000, true], ["localhost", 8009, true],
 			["localhost", 8010, false], ["127.0.0.1", 8000, false],
 		] as const) {
-			expect(allowed({ url: `http://${host}:${port}/cursor-pi-tool-bridge/non-secret-fixture/mcp` }, config)).toBe(expected);
+			expect(matches("http://localhost:800*/mcp", `http://${host}:${port}/cursor-pi-tool-bridge/non-secret-fixture/mcp`)).toBe(expected);
 		}
 	});
 

@@ -61,8 +61,9 @@ describe("syncCursorSdkLocalModelCatalog", () => {
 		expect(projectCursorModelsForLocalValidation(MODELS)).toEqual([
 			{ id: "composer-2.5", aliases: ["composer"] },
 			{ id: "max-model", variants: [
-				{ params: [{ id: "context", value: "1m" }], isMaxMode: true },
-				{ params: [{ id: "context", value: "200k" }] },
+				// SDK1.5.2 drops env-catalog variants without a displayName.
+				{ params: [{ id: "context", value: "1m" }], displayName: "Max Model 1M", isMaxMode: true },
+				{ params: [{ id: "context", value: "200k" }], displayName: "Max Model 200K" },
 			] },
 		]);
 	});

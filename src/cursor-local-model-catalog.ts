@@ -5,7 +5,7 @@ import { fingerprintApiKey, loadFreshCachedModels } from "./model-list-cache.js"
 export const CURSOR_SDK_LOCAL_MODEL_CATALOG_ENV = "CURSOR_SDK_LOCAL_MODEL_CATALOG_JSON";
 
 type LocalValidationModel = Pick<ModelListItem, "id" | "aliases"> & {
-	variants?: Array<Pick<ModelVariant, "params" | "isMaxMode">>;
+	variants?: Array<Pick<ModelVariant, "params" | "displayName" | "isMaxMode">>;
 };
 
 let ownedValue: string | undefined;
@@ -13,13 +13,14 @@ let ownedValue: string | undefined;
 /**
  * Keep only what SDK validation reads: id/aliases for lookup, and variants only when one is max mode.
  * The env var is inherited by every child process, so the full catalog (~90 KB) is not passed.
+ * SDK1.5.2 normalizes env-catalog variants only when each carries a string displayName.
  */
 export function projectCursorModelsForLocalValidation(models: readonly ModelListItem[]): LocalValidationModel[] {
 	return models.map(({ id, aliases, variants }) => ({
 		id,
 		...(aliases?.length ? { aliases } : {}),
 		...(variants?.some((variant) => variant.isMaxMode === true)
-			? { variants: variants.map(({ params, isMaxMode }) => ({ params, ...(isMaxMode === true ? { isMaxMode } : {}) })) }
+			? { variants: variants.map(({ params, displayName, isMaxMode }) => ({ params, displayName, ...(isMaxMode === true ? { isMaxMode } : {}) })) }
 			: {}),
 	}));
 }

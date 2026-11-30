@@ -31,6 +31,7 @@ function createMockAgent(): SDKAgent {
 		send: mockSend,
 		close: vi.fn(),
 		reload: vi.fn().mockResolvedValue(undefined),
+		summarize: vi.fn().mockResolvedValue(createMockAgentRun()),
 		listArtifacts: vi.fn().mockResolvedValue([]),
 		downloadArtifact: vi.fn().mockResolvedValue(Buffer.from("")),
 		getUsage: vi.fn().mockResolvedValue({ usage: { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, totalTokens: 0 }, runs: [] }),

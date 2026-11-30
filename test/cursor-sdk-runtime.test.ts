@@ -15,8 +15,11 @@ afterEach(() => {
 it("initializes real native Bash parsing before SDK import when Pi lives outside the extension tree", async () => {
 	vi.stubEnv("CURSOR_TREE_SITTER_VENDOR_DIR", undefined);
 	// Neither the launcher nor the Node executable can reach this extension's node_modules.
+	// 1.5.x still resolves the platform package here: the locator anchors at the
+	// SDK bundle's own directory (new), not only argv[1]/execPath, and the
+	// platform package installs beside @cursor/sdk.
 	process.argv[1] = join(dirname(process.execPath), "pi-sibling", "cli.js");
-	expect(loadInstalledCursorParsers(sdkEntry)[0].available).toBe(false);
+	expect(loadInstalledCursorParsers(sdkEntry)[0].available).toBe(true);
 	// Re-import so vendor-env side effects run before the static @cursor/sdk import (#228).
 	vi.resetModules();
 	const { loadCursorSdk } = await import("../src/cursor-sdk-runtime.js");

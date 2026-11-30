@@ -45,12 +45,15 @@ for (const target of [dns, dns.promises, dns.Resolver.prototype, dns.promises.Re
 	}
 }
 // No subprocess, worker, or native-addon escape to an unguarded network stack.
-const denyEscape = () => { throw new Error("SDK_CONTRACT_PROCESS_BLOCKED"); };
+const denyEscape = (api) => () => {
+	evidence.blocked.push({ api, afterCreate: evidence.created });
+	throw new Error("SDK_CONTRACT_PROCESS_BLOCKED");
+};
 for (const name of ["spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork"]) {
-	childProcess[name] = denyEscape;
+	childProcess[name] = denyEscape(name);
 }
-workers.Worker = denyEscape;
-process.dlopen = denyEscape;
+workers.Worker = denyEscape("worker");
+process.dlopen = denyEscape("dlopen");
 syncBuiltinESMExports();
 let agent, run, hook;
 const watchdog = setTimeout(() => process.exit(124), 10_000);
@@ -639,16 +642,12 @@ describe("Cursor SDK lazy runtime imports", () => {
 			expect(evidence.blocked).toEqual([]);
 			expect(evidence.failure.message).toContain("SDK_CONTRACT_LAZY_MODULE_MISSING");
 		} else {
-			expect(evidence.failure).toBeUndefined();
-			expect(evidence.sent).toBe(true);
-			expect(evidence.outcome).toMatchObject({
-				status: "error",
-				error: { message: expect.stringContaining("SDK_CONTRACT_NETWORK_BLOCKED") },
-			});
-			// The installed SDK reaches this exchange before authenticated inference.
-			expect(evidence.blocked).toEqual([{
-				api: "fetch", afterCreate: true, url: "https://api2.cursor.sh/auth/exchange_user_api_key",
-			}]);
+			// SDK1.5.2 loads the native local runtime (process.dlopen) during first-send
+			// linking, before any network exchange; SDK1.0.40 reached the auth fetch first.
+			// The SDK surfaces the blocked native load as UnknownAgentError.
+			expect(evidence.failure).toEqual({ name: "UnknownAgentError", message: "SDK_CONTRACT_PROCESS_BLOCKED" });
+			expect(evidence.sent).toBe(false);
+			expect(evidence.blocked).toEqual([{ api: "dlopen", afterCreate: true }]);
 		}
 	}, 20_000);
 

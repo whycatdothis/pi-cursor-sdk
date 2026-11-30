@@ -86,9 +86,18 @@ describe("installed SDK Claude hook output and native exit contract", () => {
 		expect(response).toMatchObject({ permission: "allow", updated_input: { command: "rewritten command" } });
 	}, 30_000);
 
-	it("does not interpret a mismatched nested event or overwrite an explicit top-level decision", async () => {
-		const mismatch = await hookResponse({ hookSpecificOutput: { hookEventName: "PostToolUse", permissionDecision: "deny" } });
-		expect(mismatch?.permission).toBeUndefined();
+	it("does not interpret a mismatched nested allow or overwrite an explicit top-level decision", async () => {
+		// 1.5.x drift: the nested-deny read bypasses the hookEventName guard, so a
+		// mismatched nested deny now applies (fail-closed direction only). Pin that
+		// a mismatched nested allow is still ignored — the unsafe direction must
+		// stay guarded.
+		const mismatchAllow = await hookResponse({ hookSpecificOutput: {
+			hookEventName: "PostToolUse", permissionDecision: "allow", updatedInput: { command: "nested rewrite" },
+		} });
+		expect(mismatchAllow?.permission).toBeUndefined();
+		expect(mismatchAllow?.updated_input).toBeUndefined();
+		const mismatchDeny = await hookResponse({ hookSpecificOutput: { hookEventName: "PostToolUse", permissionDecision: "deny" } });
+		expect(mismatchDeny?.permission).toBe("deny");
 		const explicit = await hookResponse({ permission: "deny", hookSpecificOutput: {
 			hookEventName: "PreToolUse", permissionDecision: "allow",
 		} });

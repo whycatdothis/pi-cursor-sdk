@@ -74,8 +74,10 @@ describe("Cursor ripgrep path", () => {
 		const bundle = readInstalledPackageDistText("@cursor/sdk");
 
 		// Absolute CURSOR_RIPGREP_PATH wins; otherwise platform-package lookup, then PATH, then configure.
+		// 1.5.x inlines the resolution at the create site (no resolveRipgrepFromPath
+		// binding); pin the ordering structurally instead of by minified name.
 		expect(bundle).toContain("CURSOR_RIPGREP_PATH");
-		expect(bundle).toContain("resolveRipgrepFromPath");
+		expect(bundle).toMatch(/process\.env\.CURSOR_RIPGREP_PATH[^]{0,200}?isAbsolute[^]{0,200}?binaryName:[\w$]+,excludedWorkspaceDir[^]{0,100}?\|\|/);
 		expect(bundle).toContain("excludedWorkspaceDir");
 		expect(bundle).toContain('throw new Error("configureRipgrepPath: path must not be empty")');
 		expect(bundle).toContain("Ripgrep path not configured. Call configureRipgrepPath() at startup.");

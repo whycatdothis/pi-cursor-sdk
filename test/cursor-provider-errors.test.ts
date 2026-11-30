@@ -1,10 +1,7 @@
-import { createRequire } from "node:module";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import { resolveInstalledPackageRoot } from "./helpers/installed-package.js";
 import { AuthenticationError, IntegrationNotConnectedError, convertConnectError } from "@cursor/sdk";
 import { ConnectError, Code } from "@connectrpc/connect";
 import { describe, expect, it } from "vitest";
+import { installedCursorModules } from "./helpers/cursor-sdk-installed-modules.js";
 import { makeCursorSdkStallAbortWrapperConnectError } from "./helpers/cursor-sdk-stall-error.js";
 import {
 	classifyCursorConnectError,
@@ -350,10 +347,14 @@ describe("cursor-provider-errors", () => {
 
 	it("classifies a backend UNAVAILABLE ConnectError after @cursor/sdk re-wraps it as NetworkError (#265)", async () => {
 		// The SDK owns Connect 1; the root Connect 2 fixtures above exercise structural classification.
-		const sdkRequire = createRequire(join(resolveInstalledPackageRoot("@cursor/sdk"), "dist/esm/index.js"));
-		const sdkConnect = await import(pathToFileURL(sdkRequire.resolve("@connectrpc/connect")).href);
-		expect(sdkConnect.ConnectError).not.toBe(ConnectError);
-		const raw = new sdkConnect.ConnectError("Error", sdkConnect.Code.Unavailable);
+		// 1.5.x no longer ships @connectrpc/connect as a resolvable package (it is
+		// webpack-vendored), so load the vendored ConnectError from the installed
+		// module table instead of resolving the package, which now lands on root
+		// Connect 2 whose findDetails registry contract rejects the v1 fixture.
+		const modules = await installedCursorModules();
+		const vendored = modules("/connect-error.js") as { T: new (message: string, code: number) => ConnectError };
+		expect(vendored.T).not.toBe(ConnectError);
+		const raw = new vendored.T("Error", 14); // connect Code.Unavailable; asserted on the cause below
 		raw.details = [{ type: "aiserver.v1.ErrorDetails", value: new Uint8Array() }];
 		const error = convertConnectError(raw);
 

@@ -114,7 +114,9 @@ export async function prepareInstalledBootstrapEmitters() {
 			if (previous.term === undefined) delete process.env.TERM; else process.env.TERM = previous.term;
 		}
 		const contextFactory = Object.values(core).filter((value): value is () => any => typeof value === "function" && value.length === 0);
-		const loggerFactory = Object.values(logger).filter((value): value is (name: string) => any => typeof value === "function");
+		// 1.5.x added a zero-arg transport factory beside the named logger factory;
+		// the logger factory is the one taking a name.
+		const loggerFactory = Object.values(logger).filter((value): value is (name: string) => any => typeof value === "function" && value.length === 1);
 		if (contextFactory.length !== 1 || loggerFactory.length !== 1) throw new Error("Installed context/logger exports changed");
 		let readerCalls = 0;
 		const plugin = runInNewContext(pluginSource, {

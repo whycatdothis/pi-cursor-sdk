@@ -60,17 +60,23 @@ async function discoverInstalledCursorModules() {
 	const entry = join(root, "dist/esm/index.js");
 	const source = readFileSync(entry, "utf8");
 	const ast = ts.createSourceFile(entry, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
-	let table: Record<string, any> | undefined;
+	let tableSource: string | undefined;
 	function visit(node: ts.Node): void {
 		if (ts.isObjectLiteralExpression(node) && node.properties.some((property) =>
 			property.name && ts.isStringLiteral(property.name) && property.name.text === "./src/agent/store/sdk-state-root.ts")) {
-			table = runInThisContext(`(${node.getText(ast)})`, { filename: entry });
+			tableSource = node.getText(ast);
 			return;
 		}
-		if (!table) ts.forEachChild(node, visit);
+		if (!tableSource) ts.forEachChild(node, visit);
 	}
 	visit(ast);
-	if (!table) throw new Error("Installed SDK module table changed");
+	if (!tableSource) throw new Error("Installed SDK module table changed");
+	// Bun-built 1.5.x inline-table factories reference file-scope bundler bindings
+	// (r = the chunk's __filename polyfill from fileURLToPath(import.meta.url)).
+	// The AST-evaluated literal has no access to index.js's module scope, so
+	// re-close it over a wrapper supplying that binding; factory parameter lists
+	// were renamed by the bundler to avoid colliding with it.
+	const table = (runInThisContext(`((r) => (${tableSource}))`, { filename: entry }) as (chunkFilename: string) => Record<string, any>)(entry);
 	// Discover chunks by their exported module tables, never numeric bundle IDs.
 	for (const name of readdirSync(join(root, "dist/esm")).filter((name) => name.endsWith(".js") && name !== "index.js")) {
 		if (!readFileSync(join(root, "dist/esm", name), "utf8").includes("__webpack_esm_modules__")) continue;
@@ -123,7 +129,8 @@ async function discoverInstalledCursorModules() {
 				if (!factory) throw new Error(`Installed SDK module missing: ${name}`);
 				const source = factory.toString();
 				if (!source.endsWith("}")) throw new Error("Installed SDK factory changed");
-				const observed = runInThisContext(`({${source.slice(0, -1)}; return ${binding}; }})`, { filename: entry });
+				// Re-closed over the chunk's __filename binding; see the table evaluation above.
+				const observed = (runInThisContext(`((r) => ({${source.slice(0, -1)}; return ${binding}; }}))`, { filename: entry }) as (chunkFilename: string) => Record<string, any>)(entry);
 				const module = { exports: {} };
 				cache[name] = module.exports;
 				return observed[name](module, module.exports, load) as T;

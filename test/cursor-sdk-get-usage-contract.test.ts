@@ -40,7 +40,10 @@ describe("installed Cursor SDK getUsage contract", () => {
 		const { Agent } = await loadCursorSdk();
 		await expect(Agent.getUsage("agent-local-contract", { runId: "run-client-label" })).rejects.toThrow("backend never receives it");
 	});
-	it("attaches a no-op error listener before local shell snapshot writes and end", async () => {
+	it("attaches a no-op error listener before local shell snapshot writes, then destroys after flush", async () => {
+		// SDK1.5.2 ships the snapshot writer as `write(text, () => destroy())` with the no-op error
+		// listener extracted into a shared helper (auto-included by execute); SDK1.0.40 wrote then
+		// end()ed the pipe inline. The fail-safe listener and null guard are the pinned contract.
 		const modules = await installedCursorModules();
 		const { declarations, execute } = installedCursorModuleDeclarations(modules.factorySource("../shell-exec/dist/api/index.js"));
 		const writers = [...declarations.values()].filter((node) => {
@@ -55,24 +58,31 @@ describe("installed Cursor SDK getUsage contract", () => {
 				ts.forEachChild(child, visit);
 			}
 			visit(node);
-			return methods.has("write") && methods.has("end");
+			return methods.has("write") && !methods.has("end");
 		});
 		expect(writers).toHaveLength(1);
-		const write = execute<(stream: EventEmitter & { write(text: string): void; end(): void } | null | undefined, text: string) => void>(writers[0]!);
+		const write = execute<(stream: EventEmitter & { write(text: string, callback: () => void): void; end(): void; destroy(): void } | null | undefined, text: string) => void>(writers[0]!);
 		const calls: string[] = [];
+		let flushed: (() => void) | undefined;
 		const stream = Object.assign(new EventEmitter(), {
-			write(this: EventEmitter, text: string) {
-				calls.push(text);
+			write(this: EventEmitter, text: string, callback: () => void) {
+				calls.push(`write:${text}:listeners=${this.listenerCount("error")}`);
 				this.emit("error", new Error("offline write error"));
+				flushed = callback;
 			},
 			end(this: EventEmitter) {
 				calls.push("end");
-				this.emit("error", new Error("offline end error"));
+			},
+			destroy(this: EventEmitter) {
+				calls.push("destroy");
 			},
 		});
 		const on = vi.spyOn(stream, "on");
 		expect(() => write(stream, "shell snapshot")).not.toThrow();
-		expect(calls).toEqual(["shell snapshot", "end"]);
+		// The listener must be attached before write; the pipe is destroyed only after flush.
+		expect(calls).toEqual(["write:shell snapshot:listeners=1"]);
+		flushed!();
+		expect(calls).toEqual(["write:shell snapshot:listeners=1", "destroy"]);
 		expect(on).toHaveBeenCalledExactlyOnceWith("error", expect.any(Function));
 		const listener = stream.listeners("error")[0]!;
 		expect(listener(new Error("offline listener error"))).toBeUndefined();

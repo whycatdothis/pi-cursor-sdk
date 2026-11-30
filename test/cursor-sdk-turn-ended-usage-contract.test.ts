@@ -90,8 +90,12 @@ describe("installed Cursor SDK turn-ended usage contract", () => {
 
 		const sdkBundle = readFileSync(require.resolve("@cursor/sdk"), "utf8");
 		expect(sdkBundle).toMatch(/"\.\/src\/agent\/usage-types\.ts"/);
-		// Published toTokenUsage/sumTokenUsage: additive totalTokens = input+output+cacheRead+cacheWrite.
-		expect(sdkBundle).toMatch(/totalTokens:\w\+\w\+\w\+\w/);
+		// 1.5.x changed published toTokenUsage/sumTokenUsage to totalTokens =
+		// input+output (cache fields excluded), adopting the partition semantics
+		// this package derived from the #196 raw observations. The 1.0.23 fixture
+		// below stays as the historical four-term additive record.
+		expect(sdkBundle).toMatch(/totalTokens:\w\+\w,/);
+		expect(sdkBundle).not.toMatch(/totalTokens:\w\+\w\+\w/);
 		expect(fixture.installedSdkPublishedTransform.totalTokensFormula).toBe(
 			"inputTokens + outputTokens + cacheReadTokens + cacheWriteTokens",
 		);
@@ -135,7 +139,8 @@ describe("installed Cursor SDK turn-ended usage contract", () => {
 			expect(
 				partial.usage.input + partial.usage.cacheRead + partial.usage.cacheWrite + partial.usage.output,
 			).toBe(partial.usage.totalTokens);
-			// Explicitly reject the published SDK additive total for raw local turn-ended samples.
+			// Explicitly reject the pre-1.5 published SDK four-term additive total for
+			// raw local turn-ended samples; the 1.5.x published transform agrees.
 			const publishedAdditiveTotal =
 				sample.usage.inputTokens +
 				sample.usage.outputTokens +
