@@ -11,6 +11,7 @@ import {
 	type CursorLiveToolResultConsumption,
 } from "./cursor-live-run-accounting.js";
 import type { CursorSdkTurnUsage } from "./cursor-usage-accounting.js";
+import { markCursorLocalRunTerminalError } from "./cursor-local-run-terminal-error.js";
 import type { CursorNativeToolDisplayItem, CursorNativeToolDisplayState } from "./cursor-native-tool-display-state.js";
 import type { CursorPiBridgeToolRequest, CursorPiToolBridgeRun } from "./cursor-pi-tool-bridge.js";
 import type { CursorRunOutcome } from "./cursor-provider-run-outcome.js";
@@ -25,6 +26,22 @@ export class CursorLiveRunAbortError extends Error {
 	}
 }
 
+export class CursorLiveRunStallError extends Error {
+	readonly runId: string;
+	readonly timeoutMs: number;
+	constructor(timeoutMs: number, runId: string) {
+		super(
+			`Cursor live run made no progress for ${Math.round(timeoutMs / 1000)}s; ` +
+				`the run was cancelled as unresponsive. Retry the prompt. ` +
+				`Set PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS to adjust, or 0 to disable.`,
+		);
+		this.name = "CursorLiveRunStallError";
+		this.runId = runId;
+		this.timeoutMs = timeoutMs;
+	}
+}
+
+/** Bounds a single waitForProgress wait; on expiry the coordinator cancels the attached SDK run and rejects. */
 export type CursorLiveQueuedEvent =
 	| { type: "thinking-delta"; text: string }
 	| { type: "thinking-completed" }
@@ -115,7 +132,7 @@ export interface CursorLiveRunCoordinator {
 	getPendingFromContext(context: Context, getReplayId: CursorReplayIdResolver, scopeKey: string): CursorLiveRun | undefined;
 	getActiveForScope(scopeKey?: string): CursorLiveRun | undefined;
 	isReady(run: CursorLiveRun): boolean;
-	waitForProgress(run: CursorLiveRun, signal?: AbortSignal): Promise<void>;
+	waitForProgress(run: CursorLiveRun, signal?: AbortSignal, stallTimeoutMs?: number): Promise<void>;
 	withRunLease<T>(run: CursorLiveRun, signal: AbortSignal | undefined, body: () => Promise<T>): Promise<T>;
 	requestIdleDispose(run: CursorLiveRun): void;
 	release(run: CursorLiveRun): Promise<void>;
@@ -132,6 +149,7 @@ function isPendingBridgeToolRequest(run: CursorLiveRun, request: CursorPiBridgeT
 export interface CursorLiveRunRecord {
 	id: string;
 	bridgeRun?: CursorLiveBridgeMatcher;
+	sessionBridgeRun?: CursorLiveBridgeMatcher;
 	sessionAgentScopeKey?: string;
 }
 
@@ -166,6 +184,8 @@ interface CursorLiveRunPrivateState {
 	waiters: Set<ProgressWaiter>;
 	idleDisposeTimer?: ReturnType<typeof setTimeout>;
 	idleDisposeRequested: boolean;
+	/** Set by the first notifyProgress: the send→first-event window belongs to the send-path stall watchdog until then. */
+	hasSeenProgress: boolean;
 	pendingCallUnsubscribers?: Array<() => void>;
 	leased: boolean;
 	leaseQueue: LeaseWaiter[];
@@ -196,7 +216,8 @@ export function matchesCursorLiveRunToolResult(
 ): boolean {
 	const replayId = getReplayId(message.toolCallId);
 	if (replayId) return replayId === run.id;
-	return run.bridgeRun?.hasPendingPiToolCallId(message.toolCallId) ?? false;
+	if (run.bridgeRun?.hasPendingPiToolCallId(message.toolCallId)) return true;
+	return run.sessionBridgeRun?.hasPendingPiToolCallId(message.toolCallId) ?? false;
 }
 
 export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDeps): CursorLiveRunCoordinator {
@@ -211,6 +232,7 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 			state = {
 				waiters: new Set(),
 				idleDisposeRequested: false,
+				hasSeenProgress: false,
 				leased: false,
 				leaseQueue: [],
 			};
@@ -235,6 +257,7 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 
 	function notifyProgress(run: CursorLiveRun): void {
 		const state = getPrivateState(run);
+		state.hasSeenProgress = true;
 		const waiters = [...state.waiters];
 		state.waiters.clear();
 		for (const waiter of waiters) {
@@ -386,6 +409,7 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 			privateStates.set(run, {
 				waiters: new Set(),
 				idleDisposeRequested: false,
+				hasSeenProgress: false,
 				leased: false,
 				leaseQueue: [],
 			});
@@ -512,15 +536,41 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 			return run.resources.kind !== "open" || run.pendingEvents.length > 0 || run.outcome.kind !== "running";
 		},
 
-		async waitForProgress(run, signal): Promise<void> {
+		async waitForProgress(run, signal, stallTimeoutMs): Promise<void> {
 			if (signal?.aborted) throw new CursorLiveRunAbortError();
 			if (coordinator.isReady(run)) return;
 			await new Promise<void>((resolve, reject) => {
 				const state = getPrivateState(run);
 				const waiter: ProgressWaiter = { resolve, reject, signal };
+				// The send→first-event window belongs to the send-path stall watchdog
+				// (60s/30s); this watch only bounds mid-turn waits on a run that has
+				// already proven it can make progress.
+				const stallBounded = stallTimeoutMs !== undefined && stallTimeoutMs > 0 && state.hasSeenProgress;
+				const stallBridges = stallBounded
+					? [
+							...new Set(
+								[run.bridgeRun, run.sessionBridgeRun].filter((bridge): bridge is CursorPiToolBridgeRun => bridge !== undefined),
+							),
+						]
+					: [];
+				const bridgeUnsubscribes: Array<() => void> = [];
+				let stallTimer: ReturnType<typeof setTimeout> | undefined;
+				const disarmStallTimer = (): void => {
+					if (!stallTimer) return;
+					clearTimeout(stallTimer);
+					stallTimer = undefined;
+				};
 				const cleanup = (): void => {
 					state.waiters.delete(waiter);
 					if (waiter.onAbort) signal?.removeEventListener("abort", waiter.onAbort);
+					for (const unsubscribe of bridgeUnsubscribes.splice(0)) {
+						try {
+							unsubscribe();
+						} catch {
+							// Listener detach must not break waiter settlement.
+						}
+					}
+					disarmStallTimer();
 				};
 				const onAbort = (): void => {
 					cleanup();
@@ -532,6 +582,51 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 					resolve();
 				};
 				state.waiters.add(waiter);
+				if (stallBounded) {
+					const armStallTimer = (): void => {
+						if (stallTimer) return;
+						stallTimer = setTimeout(() => {
+							cleanup();
+							const error = new CursorLiveRunStallError(stallTimeoutMs, run.id);
+							try {
+								run.debugRecorder?.recordCoordinatorEvent("live_run_progress_stall", {
+									runId: run.id,
+									timeoutMs: stallTimeoutMs,
+								});
+							} catch {
+								// Debug capture must not change waiter settlement.
+							}
+							// Fold the forced cancel into an "error" wait outcome, mirroring the
+							// send-path stream stall watchdog, then stop native tool processes.
+							// The sdkRun interface only declares cancel(); the cast holds because
+							// the single production attachSdkRun caller passes the real SDK Run.
+							if (run.sdkRun) {
+								markCursorLocalRunTerminalError(run.sdkRun as Parameters<typeof markCursorLocalRunTerminalError>[0], {
+									message: error.message,
+								});
+							}
+							void cancelCursorLiveSdkRun(run).catch(() => {});
+							reject(error);
+						}, stallTimeoutMs);
+						stallTimer.unref?.();
+					};
+					// A bridged pi tool executing keeps the run legitimately silent; the
+					// wedge this watch catches is silence after the result went back to
+					// the executor. Only bound the wait with no bridge call in flight,
+					// and give the executor a fresh window once the last call settles.
+					const syncStallTimer = (): void => {
+						if (stallBridges.some((bridge) => bridge.hasPendingToolCalls())) disarmStallTimer();
+						else armStallTimer();
+					};
+					for (const bridge of stallBridges) {
+						try {
+							bridgeUnsubscribes.push(bridge.onPendingToolCallsChanged(syncStallTimer));
+						} catch {
+							// A bridge that cannot report pending state fails open: the wait stays bounded.
+						}
+					}
+					syncStallTimer();
+				}
 				if (signal?.aborted) {
 					onAbort();
 					return;

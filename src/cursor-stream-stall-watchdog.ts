@@ -34,11 +34,15 @@ export function clearCursorStreamStallWarmAgent(agentId: string): void {
 	warmStreamAgents.delete(agentId);
 }
 
+// Node timers are 32-bit; larger delays overflow and fire after ~1ms.
+const MAX_NODE_TIMER_DELAY_MS = 2_147_483_647;
+
 function parseNonNegativeNumber(value: string | undefined): number | undefined {
 	const trimmed = value?.trim();
 	if (!trimmed) return undefined;
 	const parsed = Number(trimmed);
-	return Number.isFinite(parsed) && parsed >= 0 ? parsed : undefined;
+	if (!Number.isFinite(parsed) || parsed < 0) return undefined;
+	return Math.min(parsed, MAX_NODE_TIMER_DELAY_MS);
 }
 
 /** Returns the stall timeout in ms; 0 disables the watchdog. Explicit env overrides win for both windows. */
@@ -49,7 +53,7 @@ export function resolveCursorStreamStallTimeoutMs(
 	const explicitMs = parseNonNegativeNumber(env[CURSOR_STREAM_STALL_TIMEOUT_MS_ENV]);
 	if (explicitMs !== undefined) return explicitMs;
 	const explicitSeconds = parseNonNegativeNumber(env[CURSOR_STREAM_STALL_TIMEOUT_SECONDS_ENV]);
-	if (explicitSeconds !== undefined) return explicitSeconds * 1000;
+	if (explicitSeconds !== undefined) return Math.min(explicitSeconds * 1000, MAX_NODE_TIMER_DELAY_MS);
 	return subsequent
 		? DEFAULT_CURSOR_STREAM_STALL_SUBSEQUENT_TIMEOUT_MS
 		: DEFAULT_CURSOR_STREAM_STALL_FIRST_TIMEOUT_MS;
@@ -61,6 +65,71 @@ export function resolveCursorStreamStallTimeoutMsForAgent(
 	env: Record<string, string | undefined> = process.env,
 ): number {
 	return resolveCursorStreamStallTimeoutMs(env, agentId !== undefined && hasCursorStreamStallWarmAgent(agentId));
+}
+
+export const CURSOR_LIVE_RUN_STALL_TIMEOUT_MS_ENV = "PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS";
+export const CURSOR_LIVE_RUN_STALL_TIMEOUT_SECONDS_ENV = "PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_SECONDS";
+
+// The send-path watchdog disarms on the first stream event, so a run that wedges
+// mid-turn (tool continuation, backend stall with no model request in flight)
+// needs its own bound while the drain waits for progress. It arms only after the
+// run's first progress event (the send→first-event window stays with the
+// send-path watchdog above) and only while no bridged pi tool call is executing
+// (see waitForProgress), so it can stay short; long bridged tools are never
+// cancelled by it.
+const DEFAULT_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS = 15_000;
+
+/** Timeout for one no-progress drain wait in ms; 0 disables. Explicit env overrides win. */
+export function resolveCursorLiveRunStallTimeoutMs(
+	env: Record<string, string | undefined> = process.env,
+): number {
+	const explicitMs = parseNonNegativeNumber(env[CURSOR_LIVE_RUN_STALL_TIMEOUT_MS_ENV]);
+	if (explicitMs !== undefined) return explicitMs;
+	const explicitSeconds = parseNonNegativeNumber(env[CURSOR_LIVE_RUN_STALL_TIMEOUT_SECONDS_ENV]);
+	if (explicitSeconds !== undefined) return Math.min(explicitSeconds * 1000, MAX_NODE_TIMER_DELAY_MS);
+	return DEFAULT_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS;
+}
+
+export const CURSOR_STALL_MAX_RETRIES_ENV = "PI_CURSOR_STALL_MAX_RETRIES";
+
+// A stall fire means the wedged run was cancelled without producing anything,
+// so re-sending is equivalent to the user retrying the prompt manually — except
+// automatic. One retry keeps a wedged turn invisible; more only delays the
+// error the user needs to see when the backend is genuinely down.
+const DEFAULT_CURSOR_STALL_MAX_RETRIES = 1;
+
+/** Automatic resend attempts after a stall-cancelled run; 0 disables. */
+export function resolveCursorStallMaxRetries(
+	env: Record<string, string | undefined> = process.env,
+): number {
+	const explicit = parseNonNegativeNumber(env[CURSOR_STALL_MAX_RETRIES_ENV]);
+	if (explicit !== undefined) return Math.floor(explicit);
+	return DEFAULT_CURSOR_STALL_MAX_RETRIES;
+}
+
+export interface CursorStallRetryOptions {
+	/** Automatic re-attempts after a retriable stall; each retry reruns body. */
+	maxRetries: number;
+	/** Whether the thrown error permits another attempt (abort checks included). */
+	isRetriable: (error: unknown) => boolean;
+	/** Called before each retry; attempt is 1-based. */
+	onRetry?: (error: unknown, attempt: number) => void;
+}
+
+/**
+ * Reruns body after a retriable stall. The stall watchdogs cancel the wedged
+ * run before throwing, so every attempt starts a fresh run — the automatic
+ * form of the user resending the prompt.
+ */
+export async function withCursorStallRetry<T>(options: CursorStallRetryOptions, body: () => Promise<T>): Promise<T> {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			return await body();
+		} catch (error) {
+			if (attempt >= options.maxRetries || !options.isRetriable(error)) throw error;
+			options.onRetry?.(error, attempt + 1);
+		}
+	}
 }
 
 export class CursorStreamStallError extends Error {

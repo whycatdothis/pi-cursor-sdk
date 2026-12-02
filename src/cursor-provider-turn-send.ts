@@ -7,8 +7,10 @@ import { recordCursorSessionAgentLineage } from "./cursor-session-agent-lineage.
 import { watchCursorLocalRunTerminalError } from "./cursor-local-run-terminal-error.js";
 import {
 	CursorStreamStallError,
+	resolveCursorStallMaxRetries,
 	resolveCursorStreamStallTimeoutMsForAgent,
 	startCursorStreamStallWatchdog,
+	withCursorStallRetry,
 } from "./cursor-stream-stall-watchdog.js";
 import type { installCursorSdkProcessErrorGuard } from "./cursor-sdk-process-error-guard.js";
 import type {
@@ -54,6 +56,33 @@ function recordDebug(action: () => void): void {
 }
 
 export async function sendCursorProviderTurn(sendParams: SendCursorProviderTurnParams): Promise<CursorProviderTurnSendResult> {
+	const { params, prepared, sdkEventDebug } = sendParams;
+	const signal = params.options?.signal;
+	// A send that stalled before returning produced nothing; resending the same
+	// payload is the user's manual prompt retry, automated. The one-shot force
+	// override is consumed by the first attempt that reaches the send and kept
+	// for the replacement send after a stall.
+	const forceOverride: { value?: boolean } = {};
+	return withCursorStallRetry(
+		{
+			maxRetries: resolveCursorStallMaxRetries(),
+			isRetriable: (error) => error instanceof CursorStreamStallError && !signal?.aborted,
+			onRetry: (error, attempt) =>
+				recordDebug(() =>
+					sdkEventDebug?.recordProviderEvent("agent_send_stall_retry", {
+						attempt,
+						runId: error instanceof CursorStreamStallError ? error.runId : undefined,
+					}),
+				),
+		},
+		() => attemptCursorProviderSend(sendParams, forceOverride),
+	);
+}
+
+async function attemptCursorProviderSend(
+	sendParams: SendCursorProviderTurnParams,
+	forceOverride: { value?: boolean },
+): Promise<CursorProviderTurnSendResult> {
 	const { params, prepared, sdkEventDebug, sdkProcessErrorGuard, throwIfAborted, resolvedApiKey } = sendParams;
 	const signal = params.options?.signal;
 	const { agent, cwd, payload, meta, runtime } = prepared;
@@ -152,8 +181,11 @@ export async function sendCursorProviderTurn(sendParams: SendCursorProviderTurnP
 			},
 		};
 		throwIfAborted();
-		if (prepared.runtimeTarget === "local" && prepared.execution === "conversation" && consumeCursorLocalForceOverride(prepared.localForce, params.scope.scopeKey)) {
-			sendOptions.local = { force: true };
+		if (prepared.runtimeTarget === "local" && prepared.execution === "conversation") {
+			// One-shot flag: only the first attempt reaching the send consumes it;
+			// a stall-retried send keeps the user's force intent.
+			forceOverride.value ??= consumeCursorLocalForceOverride(prepared.localForce, params.scope.scopeKey);
+			if (forceOverride.value) sendOptions.local = { force: true };
 		}
 		const runPromise = agent.send(payload, sendOptions);
 		// Record at send initiation (promise created), including later reject/cancel paths.

@@ -594,6 +594,21 @@ PI_CURSOR_MCP_CONNECT_TIMEOUT_MS=5000 pi --model cursor/grok-4.6
 PI_CURSOR_STREAM_STALL_TIMEOUT_SECONDS=300 pi --model cursor/grok-4.6
 PI_CURSOR_STREAM_STALL_TIMEOUT_MS=300000 pi --model cursor/grok-4.6
 
+# Cancel a local live run that shows no progress for the window while a turn drains
+# it (default 15s; 0 disables). Covers mid-turn wedges after the first stream
+# event, which PI_CURSOR_STREAM_STALL_TIMEOUT_* disarms on. The watch stays
+# disarmed while a bridged pi tool call is executing, so long bridged tools are
+# never cancelled by it.
+PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_SECONDS=60 pi --model cursor/grok-4.6
+PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS=60000 pi --model cursor/grok-4.6
+
+# Automatically resend the prompt after a stall-cancelled run (default 1 retry;
+# 0 disables). Covers a stalled send and a stalled pre-send continuation; a
+# stall after partial output has streamed fails the turn without a resend.
+# Every retry starts a fresh run, so it is equivalent to retrying manually.
+PI_CURSOR_STALL_MAX_RETRIES=2 pi --model cursor/grok-4.6
+PI_CURSOR_STALL_MAX_RETRIES=0 pi --model cursor/grok-4.6 # disable
+
 # Force Cursor SDK local-agent backend streams to HTTP/1.1/SSE instead of HTTP/2.
 env 'PI_CURSOR_HTTP_1_1=true' pi --model cursor/grok-4.6
 # Or toggle it inside an interactive Cursor session.
@@ -788,13 +803,25 @@ On high-latency networks, loading the `plugins` and `team` setting sources can a
 
 ### A Cursor turn produces no output and never finishes
 
-The Cursor agent runtime has its own stall detector, but it only watches the model HTTP transport. A local run wedged before that request starts (turn scheduling behind a previous run, MCP/plugin initialization) emits zero stream events and otherwise leaves the turn pending forever. pi-cursor-sdk arms a no-progress watchdog on every local send: if no stream event arrives within **60 seconds** of `agent.send()` for an agent's first send in this process (**30 seconds** once that agent has produced a stream event), it cancels the run and fails the turn with `Cursor SDK run produced no stream events within 60s; the run was cancelled as unresponsive. Retry the prompt.` Retrying starts a fresh run; any stream event (text, thinking, tool activity) disarms the watchdog, so long tool executions are unaffected. Tune or disable it with (an explicit override applies to both windows):
+The Cursor agent runtime has its own stall detector, but it only watches the model HTTP transport. A local run wedged before that request starts (turn scheduling behind a previous run, MCP/plugin initialization) emits zero stream events and otherwise leaves the turn pending forever. pi-cursor-sdk arms a no-progress watchdog on every local send: if no stream event arrives within **60 seconds** of `agent.send()` for an agent's first send in this process (**30 seconds** once that agent has produced a stream event), it cancels the run and automatically resends the prompt once (see `PI_CURSOR_STALL_MAX_RETRIES`); the turn fails with `Cursor SDK run produced no stream events within 60s; the run was cancelled as unresponsive. Retry the prompt.` only when the retry also stalls. Every attempt starts a fresh run; any stream event (text, thinking, tool activity) disarms the watchdog, so long tool executions are unaffected. Tune or disable it with (an explicit override applies to both windows):
 
 ```bash
 PI_CURSOR_STREAM_STALL_TIMEOUT_SECONDS=300 pi --model cursor/grok-4.6
 PI_CURSOR_STREAM_STALL_TIMEOUT_MS=300000 pi --model cursor/grok-4.6
 PI_CURSOR_STREAM_STALL_TIMEOUT_MS=0 pi --model cursor/grok-4.6 # disable
 ```
+
+### A Cursor turn stalls mid-turn after producing some output
+
+The send-path watchdog above disarms on the first stream event, and the Cursor agent runtime's own stall detector only watches the model HTTP transport, which is idle while a run waits on a tool result or turn scheduling. A run that wedges after streaming (for example a bridged pi tool result that never reaches the SDK run, or a backend stall with no model request in flight) otherwise leaves the drain waiting until the turn is aborted manually. pi-cursor-sdk bounds each no-progress wait while draining a local live run: if the run shows no progress for **15 seconds**, it cancels the attached SDK run and fails the wait with `Cursor live run made no progress for 15s; the run was cancelled as unresponsive. Retry the prompt. Set PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS to adjust, or 0 to disable.` When the stall hits the pre-send continuation — the wedged run produced no visible output — the turn automatically resends the prompt once (see `PI_CURSOR_STALL_MAX_RETRIES`) and only surfaces that error when the retry also stalls; a stall later in the emit, where partial output may already be on screen, is not resent. There is no cross-run tool dedup on a resend: the stalled run's bridge is torn down on release and bridge requests get fresh per-run ids, so if the executor requests a bridge tool again it executes once more — the same outcome as a manual retry. Any queued progress event resets the window, so streaming work is unaffected. Tune or disable it with:
+
+```bash
+PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_SECONDS=60 pi --model cursor/grok-4.6
+PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS=60000 pi --model cursor/grok-4.6
+PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS=0 pi --model cursor/grok-4.6 # disable
+```
+
+The watch arms only after the run's first progress event — the send→first-event window stays governed by `PI_CURSOR_STREAM_STALL_TIMEOUT_*` (60s/30s above), so a slow first token is never cut to this shorter window. After that it runs only while no bridged pi tool call is executing: it disarms when a bridge call is in flight and arms a fresh window once the result goes back to the executor, so bridged pi tools are never cancelled by it no matter how long they run. The wedge it targets is exactly the remaining case — the executor staying silent after receiving a tool result. What it cannot see are Cursor-side tools outside the pi bridge: a tool from a configured Cursor MCP server or a silent Cursor-native command also parks the drain with no progress events. Cursor SDK MCP tool calls are otherwise allowed 3600 seconds by default (see below), and a native shell command that produces output emits progress events, so only a Cursor-side tool that stays **silent longer than the window** is cancelled as unresponsive even though it is healthy. Raise `PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS` above your longest silent Cursor-side tool if you hit this.
 
 ### A Cursor MCP tool times out
 

@@ -8,6 +8,7 @@ import {
 import { scheduler } from "node:timers/promises";
 import {
 	CursorLiveRunAbortError,
+	CursorLiveRunStallError,
 	createCursorLiveRunCoordinator,
 	hasTrailingUserMessagesAfterToolResults,
 	type CursorLiveQueuedEvent,
@@ -28,6 +29,7 @@ import { trimCurrentTurnAlreadyEmittedCursorText } from "./cursor-run-final-text
 import { formatCursorSdkAbortMessage, resolveCursorSdkAbortCause } from "./cursor-provider-errors.js";
 import { formatInactiveCursorReplayTrace } from "./cursor-native-replay-trace.js";
 import { partitionNativeToolsByActiveContext } from "./cursor-native-replay-routing.js";
+import { resolveCursorLiveRunStallTimeoutMs } from "./cursor-stream-stall-watchdog.js";
 import type { CursorSdkEventDebugRecorder } from "./cursor-sdk-event-debug.js";
 
 const DEFAULT_CURSOR_NATIVE_REPLAY_IDLE_DISPOSE_MS = 5 * 60 * 1000;
@@ -76,6 +78,16 @@ function getPendingCursorLiveRun(context: Context, scopeKey: string): CursorLive
 
 export function getActiveCursorLiveRunForCurrentScope(scopeKey?: string): CursorLiveRun | undefined {
 	return cursorLiveRuns.getActiveForScope(scopeKey);
+}
+
+/**
+ * Bounds a mid-turn progress wait: the send-path stall watchdog disarms on the
+ * first stream event, so a live run that wedges while draining (bridge tool
+ * continuation, backend stall with no model request in flight) would otherwise
+ * wait for the abort signal alone.
+ */
+export async function waitForCursorLiveRunProgress(run: CursorLiveRun, signal?: AbortSignal): Promise<void> {
+	await cursorLiveRuns.waitForProgress(run, signal, resolveCursorLiveRunStallTimeoutMs());
 }
 
 function splitTextIntoReplayDeltas(text: string): string[] {
@@ -384,7 +396,7 @@ export async function drainCursorLiveRunTurn(
 			const sdkOutcome = run.outcome;
 			switch (sdkOutcome.kind) {
 				case "running":
-					await cursorLiveRuns.waitForProgress(run, options.signal);
+					await waitForCursorLiveRunProgress(run, options.signal);
 					continue;
 				case "cancelled":
 					partial.stopReason = "aborted";
@@ -443,7 +455,7 @@ export async function drainCursorLiveRunTurn(
 			} else {
 				outcome = "error";
 				outcomeDetails = {
-					reason: "drain_error",
+					reason: error instanceof CursorLiveRunStallError ? "stall" : "drain_error",
 					errorMessage: error instanceof Error ? error.message : String(error),
 				};
 			}
@@ -489,10 +501,13 @@ export async function drainExistingCursorLiveRunBeforeSend(
 				}
 				const consumed = cursorLiveRuns.consumeToolResults(run, context, getCursorNativeReplayIdFromToolCallId);
 				await run.bridgeRun?.resolveToolResults(consumed.toolResults);
+				if (run.sessionBridgeRun && run.sessionBridgeRun !== run.bridgeRun) {
+					await run.sessionBridgeRun.resolveToolResults(consumed.toolResults);
+				}
 				const shouldChainUserInput = run.chainUserInputAfterCompletion || hasTrailingUserMessagesAfterToolResults(context);
 				if (shouldChainUserInput) run.chainUserInputAfterCompletion = true;
 				while (!cursorLiveRuns.isReady(run)) {
-					await cursorLiveRuns.waitForProgress(run, signal);
+					await waitForCursorLiveRunProgress(run, signal);
 				}
 				if (run.resources.kind !== "open") return "continue_send" as const;
 				const drainOutcome = await drainCursorLiveRunTurn(stream, partial, model, context, run, consumed.toolResultInputTokens, {
@@ -519,9 +534,18 @@ export async function drainExistingCursorLiveRunBeforeSend(
 			turnDebugRecorder?.recordDrainEvent("pre_send_end", {
 				outcome: error instanceof CursorLiveRunAbortError ? "aborted" : "error",
 				runId: run.id,
-				reason: error instanceof CursorLiveRunAbortError ? "signal_aborted" : "drain_error",
+				reason:
+					error instanceof CursorLiveRunAbortError
+						? "signal_aborted"
+						: error instanceof CursorLiveRunStallError
+							? "stall"
+							: "drain_error",
 			});
-			if (error instanceof CursorLiveRunAbortError) await cursorLiveRuns.release(run);
+			// A stalled run was force-cancelled by the stall watch; release it so the
+			// next prompt starts fresh instead of draining the stale error outcome.
+			if (error instanceof CursorLiveRunAbortError || error instanceof CursorLiveRunStallError) {
+				await cursorLiveRuns.release(run);
+			}
 			throw error;
 		}
 	}

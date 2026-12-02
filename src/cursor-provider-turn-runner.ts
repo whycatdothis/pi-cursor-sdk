@@ -1,5 +1,5 @@
 import { assertCursorNativeToolsRuntime, resolveCursorNativeToolsEnabled } from "./cursor-native-tools.js";
-import { CursorLiveRunAbortError } from "./cursor-live-run-coordinator.js";
+import { CursorLiveRunAbortError, CursorLiveRunStallError } from "./cursor-live-run-coordinator.js";
 import { cursorLiveRuns, drainExistingCursorLiveRunBeforeSend } from "./cursor-provider-live-run-drain.js";
 import { installCursorSdkProcessErrorGuard } from "./cursor-sdk-process-error-guard.js";
 import type { CursorRuntime } from "./cursor-config.js";
@@ -16,6 +16,7 @@ import {
 	resolveCursorProviderTurnConfig,
 } from "./cursor-provider-turn-prepare.js";
 import { sendCursorProviderTurn } from "./cursor-provider-turn-send.js";
+import { resolveCursorStallMaxRetries, withCursorStallRetry } from "./cursor-stream-stall-watchdog.js";
 import type {
 	CursorProviderTurnPhase,
 	CursorProviderTurnRunnerParams,
@@ -81,10 +82,24 @@ export class CursorProviderTurnRunner {
 			sdkEventDebugRef.current = this.sdkEventDebug;
 			this.sdkEventDebug?.recordContextSnapshot(context);
 			if (resolvedConfig.runtime.value === "local" && this.params.request.purpose === "normal") {
-				if (
-					(await drainExistingCursorLiveRunBeforeSend(stream, partial, model, context, options?.signal, this.sdkEventDebug, scope.scopeKey, this.params.request.occupancyFloor, nativeToolsEnabled)) ===
-					"stream_ended"
-				) {
+				// A stalled pre-send drain already released the wedged run, so the retry
+				// re-drains (now a no-op) and falls through to a fresh send below.
+				const preSendOutcome = await withCursorStallRetry(
+					{
+						maxRetries: resolveCursorStallMaxRetries(),
+						isRetriable: (error) => error instanceof CursorLiveRunStallError && !options?.signal?.aborted,
+						onRetry: (_error, attempt) => {
+							try {
+								this.sdkEventDebug?.recordProviderEvent("pre_send_stall_retry", { attempt });
+							} catch {
+								// Debug capture must never mask the stall or skip the retry.
+							}
+						},
+					},
+					() =>
+						drainExistingCursorLiveRunBeforeSend(stream, partial, model, context, options?.signal, this.sdkEventDebug, scope.scopeKey, this.params.request.occupancyFloor, nativeToolsEnabled),
+				);
+				if (preSendOutcome === "stream_ended") {
 					return;
 				}
 			}
@@ -180,7 +195,8 @@ export class CursorProviderTurnRunner {
 		} catch (error) {
 			// This body owns the session turn lease; a queued request aborted before
 			// entry must not release another request's run in handleOuterCatch().
-			if (phase.kind === "unprepared" && (error instanceof CursorLiveRunAbortError || options?.signal?.aborted)) {
+			if (phase.kind === "unprepared" &&
+				(error instanceof CursorLiveRunAbortError || error instanceof CursorLiveRunStallError || options?.signal?.aborted)) {
 				const pending = cursorLiveRuns.getActiveForScope(this.params.scope.scopeKey);
 				if (pending) await cursorLiveRuns.release(pending);
 			}

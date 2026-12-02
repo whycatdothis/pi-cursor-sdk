@@ -3,13 +3,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveCursorLocalRunTerminalError } from "../src/cursor-local-run-terminal-error.js";
 import {
 	CursorStreamStallError,
+	CURSOR_LIVE_RUN_STALL_TIMEOUT_MS_ENV,
+	CURSOR_LIVE_RUN_STALL_TIMEOUT_SECONDS_ENV,
+	CURSOR_STALL_MAX_RETRIES_ENV,
 	CURSOR_STREAM_STALL_TIMEOUT_MS_ENV,
 	CURSOR_STREAM_STALL_TIMEOUT_SECONDS_ENV,
 	clearCursorStreamStallWarmAgent,
 	hasCursorStreamStallWarmAgent,
+	resolveCursorLiveRunStallTimeoutMs,
+	resolveCursorStallMaxRetries,
 	resolveCursorStreamStallTimeoutMs,
 	resolveCursorStreamStallTimeoutMsForAgent,
 	startCursorStreamStallWatchdog,
+	withCursorStallRetry,
 } from "../src/cursor-stream-stall-watchdog.js";
 
 function fakeRun(status: Run["status"] = "running") {
@@ -19,6 +25,36 @@ function fakeRun(status: Run["status"] = "running") {
 		cancel: vi.fn(async () => {}),
 	} as unknown as Run & { cancel: ReturnType<typeof vi.fn> };
 }
+
+describe("resolveCursorLiveRunStallTimeoutMs", () => {
+	it("defaults to 15s and honors ms/seconds overrides and 0-disable", () => {
+		expect(resolveCursorLiveRunStallTimeoutMs({})).toBe(15_000);
+		expect(resolveCursorLiveRunStallTimeoutMs({ [CURSOR_LIVE_RUN_STALL_TIMEOUT_MS_ENV]: "45000" })).toBe(45_000);
+		expect(resolveCursorLiveRunStallTimeoutMs({ [CURSOR_LIVE_RUN_STALL_TIMEOUT_SECONDS_ENV]: "30" })).toBe(30_000);
+		expect(resolveCursorLiveRunStallTimeoutMs({ [CURSOR_LIVE_RUN_STALL_TIMEOUT_MS_ENV]: "0" })).toBe(0);
+		// ms wins over seconds; garbage falls back to default
+		expect(
+			resolveCursorLiveRunStallTimeoutMs({
+				[CURSOR_LIVE_RUN_STALL_TIMEOUT_MS_ENV]: "5000",
+				[CURSOR_LIVE_RUN_STALL_TIMEOUT_SECONDS_ENV]: "30",
+			}),
+		).toBe(5000);
+		expect(resolveCursorLiveRunStallTimeoutMs({ [CURSOR_LIVE_RUN_STALL_TIMEOUT_MS_ENV]: "nope" })).toBe(15_000);
+		expect(resolveCursorLiveRunStallTimeoutMs({ [CURSOR_LIVE_RUN_STALL_TIMEOUT_MS_ENV]: "-5" })).toBe(15_000);
+	});
+
+	it("clamps values beyond the 32-bit timer range instead of firing immediately", () => {
+		expect(resolveCursorLiveRunStallTimeoutMs({ [CURSOR_LIVE_RUN_STALL_TIMEOUT_MS_ENV]: "99999999999999999999" })).toBe(
+			2_147_483_647,
+		);
+		expect(resolveCursorLiveRunStallTimeoutMs({ [CURSOR_LIVE_RUN_STALL_TIMEOUT_SECONDS_ENV]: "9999999" })).toBe(
+			2_147_483_647,
+		);
+		expect(resolveCursorStreamStallTimeoutMs({ [CURSOR_STREAM_STALL_TIMEOUT_MS_ENV]: "99999999999999999999" })).toBe(
+			2_147_483_647,
+		);
+	});
+});
 
 describe("resolveCursorStreamStallTimeoutMs", () => {
 	it("defaults to 60s first / 30s subsequent and honors ms/seconds overrides and 0-disable", () => {
@@ -172,5 +208,74 @@ describe("startCursorStreamStallWatchdog", () => {
 		expect(resolveCursorStreamStallTimeoutMsForAgent("agent-cleared", {})).toBe(60_000);
 		// Clearing an unknown id is a no-op.
 		clearCursorStreamStallWarmAgent("agent-never-warm");
+	});
+});
+
+describe("resolveCursorStallMaxRetries", () => {
+	it("defaults to 1, honors explicit overrides, and floors fractions", () => {
+		expect(resolveCursorStallMaxRetries({})).toBe(1);
+		expect(resolveCursorStallMaxRetries({ [CURSOR_STALL_MAX_RETRIES_ENV]: "3" })).toBe(3);
+		expect(resolveCursorStallMaxRetries({ [CURSOR_STALL_MAX_RETRIES_ENV]: "0" })).toBe(0);
+		expect(resolveCursorStallMaxRetries({ [CURSOR_STALL_MAX_RETRIES_ENV]: "2.9" })).toBe(2);
+		// Garbage and negatives fall back to the default.
+		expect(resolveCursorStallMaxRetries({ [CURSOR_STALL_MAX_RETRIES_ENV]: "nope" })).toBe(1);
+		expect(resolveCursorStallMaxRetries({ [CURSOR_STALL_MAX_RETRIES_ENV]: "-1" })).toBe(1);
+	});
+});
+
+describe("withCursorStallRetry", () => {
+	it("returns the first success without retrying", async () => {
+		const body = vi.fn(async () => "ok");
+		const onRetry = vi.fn();
+		await expect(withCursorStallRetry({ maxRetries: 1, isRetriable: () => true, onRetry }, body)).resolves.toBe("ok");
+		expect(body).toHaveBeenCalledOnce();
+		expect(onRetry).not.toHaveBeenCalled();
+	});
+
+	it("retries a retriable failure and returns the later success", async () => {
+		const stall = new Error("wedged");
+		let calls = 0;
+		const onRetry = vi.fn();
+		const result = await withCursorStallRetry({ maxRetries: 1, isRetriable: () => true, onRetry }, async () => {
+			calls += 1;
+			if (calls === 1) throw stall;
+			return "recovered";
+		});
+		expect(result).toBe("recovered");
+		expect(calls).toBe(2);
+		expect(onRetry).toHaveBeenCalledWith(stall, 1);
+	});
+
+	it("stops after maxRetries and throws the last error", async () => {
+		const errors = [new Error("first"), new Error("second")];
+		let calls = 0;
+		const onRetry = vi.fn();
+		await expect(
+			withCursorStallRetry({ maxRetries: 1, isRetriable: () => true, onRetry }, async () => {
+				const error = errors[calls];
+				calls += 1;
+				throw error;
+			}),
+		).rejects.toBe(errors[1]);
+		expect(calls).toBe(2);
+		expect(onRetry).toHaveBeenCalledOnce();
+	});
+
+	it("does not retry an error isRetriable rejects", async () => {
+		const body = vi.fn(async () => {
+			throw new Error("fatal");
+		});
+		const onRetry = vi.fn();
+		await expect(withCursorStallRetry({ maxRetries: 3, isRetriable: () => false, onRetry }, body)).rejects.toThrow("fatal");
+		expect(body).toHaveBeenCalledOnce();
+		expect(onRetry).not.toHaveBeenCalled();
+	});
+
+	it("treats maxRetries 0 as no automatic retry", async () => {
+		const body = vi.fn(async () => {
+			throw new Error("wedged");
+		});
+		await expect(withCursorStallRetry({ maxRetries: 0, isRetriable: () => true }, body)).rejects.toThrow("wedged");
+		expect(body).toHaveBeenCalledOnce();
 	});
 });

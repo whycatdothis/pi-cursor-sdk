@@ -5,6 +5,7 @@ import {
 	drainCursorLiveRunTurn,
 	flushPendingCursorLiveRunTraceEventsToStream,
 	settleCursorLiveToolBatch,
+	waitForCursorLiveRunProgress,
 } from "./cursor-provider-live-run-drain.js";
 import {
 	buildIncompleteCursorToolRunOutcome,
@@ -35,7 +36,7 @@ export async function emitCursorLiveTurn(emitParams: EmitCursorLiveTurnParams): 
 	const emitter = new CursorPartialContentEmitter(params.stream, params.partial, -1, true);
 	try {
 		await cursorLiveRuns.withRunLease(liveRun, options?.signal, async () => {
-			await cursorLiveRuns.waitForProgress(liveRun, options?.signal);
+			await waitForCursorLiveRunProgress(liveRun, options?.signal);
 			await settleCursorLiveToolBatch(liveRun);
 			turnCoordinator.closeTraceBlock();
 			await drainCursorLiveRunTurn(params.stream, params.partial, model, params.context, liveRun, 0, {

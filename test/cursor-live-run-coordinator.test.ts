@@ -1,6 +1,6 @@
 import { scheduler } from "node:timers/promises";
 import type { SDKAgent } from "@cursor/sdk";
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type ToolResultMessage } from "@earendil-works/pi-ai";
 import { makeAssistantMessage, makeContext, makeModel } from "./helpers/pi-harness.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Client, StreamableHTTPClientTransport } from "@modelcontextprotocol/client";
@@ -9,6 +9,8 @@ import { createBridgePiHarness, createTestToolInfo, getCursorPiBridgeMcpUrl } fr
 import { __testUtils as bridgeTestUtils, type CursorPiBridgeToolRequest } from "../src/cursor-pi-tool-bridge.js";
 import {
 	createCursorLiveRunCoordinator,
+	CursorLiveRunAbortError,
+	CursorLiveRunStallError,
 	hasTrailingUserMessagesAfterToolResults,
 	type CursorLiveRun,
 } from "../src/cursor-live-run-coordinator.js";
@@ -16,6 +18,7 @@ import type { CursorPiToolBridgeRun } from "../src/cursor-pi-tool-bridge.js";
 import {
 	cursorLiveRuns,
 	drainCursorLiveRunTurn,
+	drainExistingCursorLiveRunBeforeSend,
 	resetCursorNativeReplayIdleDisposeMs,
 	setCursorNativeReplayIdleDisposeMs,
 } from "../src/cursor-provider-live-run-drain.js";
@@ -49,15 +52,27 @@ function makeCursorSdkAbortConnectError(): Error & { rawMessage: string; code: n
 
 function makeBridgeRun(id: string, pendingPiToolCallIds: string[] = []): CursorPiToolBridgeRun {
 	const pending = new Set(pendingPiToolCallIds);
+	const pendingListeners = new Set<() => void>();
+	const notifyPendingChanged = (): void => {
+		for (const listener of [...pendingListeners]) listener();
+	};
 	return {
 		id,
 		enabled: true,
 		snapshot: { tools: [], codemodeNamespaces: [], mcpToolNameToPiToolName: new Map(), piToolNameToMcpToolName: new Map() },
 		takeQueuedToolRequests: vi.fn(() => []),
-		resolveToolResults: vi.fn().mockResolvedValue(undefined),
+		resolveToolResults: vi.fn(async (toolResults: readonly ToolResultMessage[]) => {
+			for (const result of toolResults) pending.delete(result.toolCallId);
+			notifyPendingChanged();
+		}),
 		resolveToolResultsFromContext: vi.fn().mockResolvedValue(undefined),
 		hasPendingToolCalls: () => pending.size > 0,
-		onPendingToolCallsChanged: () => () => {},
+		onPendingToolCallsChanged: (listener) => {
+			pendingListeners.add(listener);
+			return () => {
+				pendingListeners.delete(listener);
+			};
+		},
 		hasPendingPiToolCallId: vi.fn((piToolCallId: string) => pending.has(piToolCallId)),
 		isBridgeMcpToolCall: vi.fn(() => false),
 		setOnToolRequest: vi.fn(),
@@ -96,6 +111,12 @@ function startRun(coordinator: ReturnType<typeof makeCoordinator>["coordinator"]
 
 function replayIdFromToolCallId(toolCallId: string): string | undefined {
 	return /^(cursor-replay-\d+)-tool-\d+$/.exec(toolCallId)?.[1];
+}
+
+/** Simulates a run that already produced progress; stall-bounded waits only arm after first progress by design. */
+function markRunProgressed(coordinator: ReturnType<typeof makeCoordinator>["coordinator"], run: CursorLiveRun): void {
+	coordinator.queueEvent(run, { type: "thinking-completed" });
+	coordinator.shiftEvent(run);
 }
 
 describe("cursor live run coordinator", () => {
@@ -652,5 +673,342 @@ describe("cursor live run coordinator", () => {
 		]);
 
 		expect(coordinator.getPendingFromContext(context, replayIdFromToolCallId, run.sessionAgentScopeKey)).toBe(run);
+	});
+
+	it("matches bridge tool results pending only on the session bridge", () => {
+		const { coordinator } = makeCoordinator();
+		const bridgeRun = makeBridgeRun("bridge-turn");
+		const sessionBridgeRun = makeBridgeRun("bridge-session", ["pi-call-9"]);
+		const run = startRun(coordinator, { id: "bridge-session", bridgeRun, sessionBridgeRun });
+		const context = makeContext([
+			{ role: "user", content: "run bridge", timestamp: 1 },
+			{ role: "toolResult", toolCallId: "pi-call-9", toolName: "read", content: [], isError: false, timestamp: 2 },
+		]);
+
+		expect(coordinator.getPendingFromContext(context, replayIdFromToolCallId, run.sessionAgentScopeKey)).toBe(run);
+	});
+
+	it("cancels the attached SDK run and rejects waitForProgress when the stall watch expires", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const run = startRun(coordinator, {});
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+
+		const wait = coordinator.waitForProgress(run, undefined, 1000);
+		const rejection = expect(wait).rejects.toThrowError(CursorLiveRunStallError);
+		await vi.advanceTimersByTimeAsync(999);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await rejection;
+		expect(sdkCancel).toHaveBeenCalledOnce();
+	});
+
+	it("resolves waitForProgress on progress before the stall watch expires", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const run = startRun(coordinator, {});
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+
+		const wait = coordinator.waitForProgress(run, undefined, 1000);
+		await vi.advanceTimersByTimeAsync(500);
+		coordinator.queueEvent(run, { type: "text-delta", text: "hi" });
+		await wait;
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+	});
+
+	it("aborts waitForProgress without firing the stall watch", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const run = startRun(coordinator, {});
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+		const controller = new AbortController();
+
+		const wait = coordinator.waitForProgress(run, controller.signal, 1000);
+		const rejection = expect(wait).rejects.toThrowError(CursorLiveRunAbortError);
+		controller.abort();
+		await rejection;
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+	});
+
+	it("holds the stall watch while a bridge tool call executes, then arms a fresh window when it settles", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		let pending = true;
+		let notify = () => {};
+		const bridge = makeBridgeRun("stall-pending-bridge");
+		bridge.hasPendingToolCalls = () => pending;
+		bridge.onPendingToolCallsChanged = (listener) => {
+			notify = listener;
+			return () => {};
+		};
+		const run = startRun(coordinator, { bridgeRun: bridge });
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+
+		const wait = coordinator.waitForProgress(run, undefined, 1000);
+		const rejection = expect(wait).rejects.toThrowError(CursorLiveRunStallError);
+		// No window runs while the tool is in flight: even far past 1000ms nothing fires.
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+
+		// The tool result just went back to the executor; a fresh full window starts now.
+		pending = false;
+		notify();
+		await vi.advanceTimersByTimeAsync(999);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await rejection;
+		expect(sdkCancel).toHaveBeenCalledOnce();
+	});
+
+	it("disarms the stall watch when a bridge tool call starts mid-wait", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		let pending = false;
+		let notify = () => {};
+		const bridge = makeBridgeRun("stall-mid-wait-bridge");
+		bridge.hasPendingToolCalls = () => pending;
+		bridge.onPendingToolCallsChanged = (listener) => {
+			notify = listener;
+			return () => {};
+		};
+		const run = startRun(coordinator, { bridgeRun: bridge });
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+
+		const wait = coordinator.waitForProgress(run, undefined, 1000);
+		await vi.advanceTimersByTimeAsync(500);
+		pending = true;
+		notify();
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+
+		coordinator.queueEvent(run, { type: "text-delta", text: "hi" });
+		await wait;
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+	});
+
+	it("detaches the bridge pending listener when the wait settles", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const unsubscribes: Array<ReturnType<typeof vi.fn>> = [];
+		const bridge = makeBridgeRun("stall-detach-bridge");
+		bridge.onPendingToolCallsChanged = vi.fn(() => {
+			const unsubscribe = vi.fn();
+			unsubscribes.push(unsubscribe);
+			return unsubscribe;
+		});
+		const run = startRun(coordinator, { bridgeRun: bridge });
+		markRunProgressed(coordinator, run);
+
+		const wait = coordinator.waitForProgress(run, undefined, 1000);
+		coordinator.queueEvent(run, { type: "text-delta", text: "hi" });
+		await wait;
+
+		// start() subscribed once for idle dispose (detaches at release); the wait's
+		// own subscription must detach when the wait settles.
+		expect(bridge.onPendingToolCallsChanged).toHaveBeenCalledTimes(2);
+		expect(unsubscribes[0]).not.toHaveBeenCalled();
+		expect(unsubscribes[1]).toHaveBeenCalledOnce();
+	});
+
+	it("leaves the pre-first-progress window unbounded, then arms the stall watch after first progress", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const run = startRun(coordinator, {});
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+
+		// The send→first-event window belongs to the send-path watchdog: no stall fire here.
+		const firstWait = coordinator.waitForProgress(run, undefined, 1000);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		coordinator.queueEvent(run, { type: "text-delta", text: "hi" });
+		await firstWait;
+		coordinator.shiftEvent(run);
+
+		// Mid-turn waits on a proven-live run are bounded.
+		const secondWait = coordinator.waitForProgress(run, undefined, 1000);
+		const rejection = expect(secondWait).rejects.toThrowError(CursorLiveRunStallError);
+		await vi.advanceTimersByTimeAsync(999);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await rejection;
+		expect(sdkCancel).toHaveBeenCalledOnce();
+	});
+
+	it("holds the stall watch while a session bridge tool call executes", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		let pending = true;
+		let notify = () => {};
+		const bridge = makeBridgeRun("stall-session-bridge");
+		bridge.hasPendingToolCalls = () => pending;
+		bridge.onPendingToolCallsChanged = (listener) => {
+			notify = listener;
+			return () => {};
+		};
+		const run = startRun(coordinator, { sessionBridgeRun: bridge });
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+
+		const wait = coordinator.waitForProgress(run, undefined, 1000);
+		const rejection = expect(wait).rejects.toThrowError(CursorLiveRunStallError);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		pending = false;
+		notify();
+		await vi.advanceTimersByTimeAsync(1000);
+		await rejection;
+		expect(sdkCancel).toHaveBeenCalledOnce();
+	});
+
+	it("fails a mid-turn drain that makes no progress instead of hanging until manual abort", async () => {
+		vi.useFakeTimers();
+		vi.stubEnv("PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS", "1000");
+		const run = cursorLiveRuns.start({
+			id: "stalled-drain",
+			agent: makeAgent(),
+			sessionAgentScopeKey: "stalled-drain-scope",
+			promptInputTokens: 1,
+		});
+		liveRunsToRelease.push(run);
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		cursorLiveRuns.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(cursorLiveRuns, run);
+		const stream = createAssistantMessageEventStream();
+
+		const drain = drainCursorLiveRunTurn(stream, makeAssistantMessage(""), makeModel(), makeContext(), run, 0, { mode: "emit" });
+		const rejection = expect(drain).rejects.toThrowError(CursorLiveRunStallError);
+		await vi.advanceTimersByTimeAsync(999);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await rejection;
+		expect(sdkCancel).toHaveBeenCalledOnce();
+	});
+
+	it("keeps a silent drain waiting when the stall timeout is disabled", async () => {
+		vi.useFakeTimers();
+		vi.stubEnv("PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS", "0");
+		const run = cursorLiveRuns.start({
+			id: "unbounded-drain",
+			agent: makeAgent(),
+			sessionAgentScopeKey: "unbounded-drain-scope",
+			promptInputTokens: 1,
+		});
+		liveRunsToRelease.push(run);
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		cursorLiveRuns.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(cursorLiveRuns, run);
+		const controller = new AbortController();
+		const stream = createAssistantMessageEventStream();
+
+		const drain = drainCursorLiveRunTurn(stream, makeAssistantMessage(""), makeModel(), makeContext(), run, 0, { mode: "emit", signal: controller.signal });
+		const rejection = expect(drain).rejects.toThrowError(CursorLiveRunAbortError);
+		await vi.advanceTimersByTimeAsync(60000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		controller.abort();
+		await rejection;
+		expect(sdkCancel).not.toHaveBeenCalled();
+	});
+
+	it("does not arm the stall watch when the timeout is 0", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const run = startRun(coordinator, {});
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+		const controller = new AbortController();
+
+		const wait = coordinator.waitForProgress(run, controller.signal, 0);
+		const rejection = expect(wait).rejects.toThrowError(CursorLiveRunAbortError);
+		await vi.advanceTimersByTimeAsync(60000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		controller.abort();
+		await rejection;
+		expect(sdkCancel).not.toHaveBeenCalled();
+	});
+
+	it("releases a stalled run so the next prompt does not drain the stale error outcome", async () => {
+		vi.useFakeTimers();
+		vi.stubEnv("PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS", "1000");
+		const run = cursorLiveRuns.start({
+			id: "stalled-pre-send",
+			agent: makeAgent(),
+			sessionAgentScopeKey: "stalled-pre-send-scope",
+			promptInputTokens: 1,
+		});
+		liveRunsToRelease.push(run);
+		cursorLiveRuns.attachSdkRun(run, { cancel: vi.fn().mockResolvedValue(undefined) });
+		markRunProgressed(cursorLiveRuns, run);
+		const stream = createAssistantMessageEventStream();
+
+		const drain = drainExistingCursorLiveRunBeforeSend(
+			stream,
+			makeAssistantMessage(""),
+			makeModel(),
+			makeContext(),
+			undefined,
+			undefined,
+			"stalled-pre-send-scope",
+		);
+		const rejection = expect(drain).rejects.toThrowError(CursorLiveRunStallError);
+		await vi.advanceTimersByTimeAsync(1000);
+		await rejection;
+		expect(cursorLiveRuns.getActiveForScope("stalled-pre-send-scope")).toBeUndefined();
+	});
+
+	it("resolves the bridge result, then fails the pre-send drain when the run still makes no progress", async () => {
+		vi.useFakeTimers();
+		vi.stubEnv("PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS", "1000");
+		const bridgeRun = makeBridgeRun("bridge-stall", ["pi-call-1"]);
+		const run = cursorLiveRuns.start({
+			id: "bridge-stall-run",
+			agent: makeAgent(),
+			bridgeRun,
+			sessionAgentScopeKey: "bridge-stall-scope",
+			promptInputTokens: 1,
+		});
+		liveRunsToRelease.push(run);
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		cursorLiveRuns.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(cursorLiveRuns, run);
+		const context = makeContext([
+			{ role: "user", content: "run bridge", timestamp: 1 },
+			{ role: "toolResult", toolCallId: "pi-call-1", toolName: "codemode", content: [], isError: false, timestamp: 2 },
+		]);
+		const stream = createAssistantMessageEventStream();
+
+		const drain = drainExistingCursorLiveRunBeforeSend(
+			stream,
+			makeAssistantMessage(""),
+			makeModel(),
+			context,
+			undefined,
+			undefined,
+			"bridge-stall-scope",
+		);
+		const rejection = expect(drain).rejects.toThrowError(CursorLiveRunStallError);
+		await vi.advanceTimersByTimeAsync(999);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await rejection;
+		expect(bridgeRun.resolveToolResults).toHaveBeenCalledOnce();
+		// Once by the stall timer, again by the drain catch releasing the wedged run.
+		expect(sdkCancel).toHaveBeenCalled();
+		expect(cursorLiveRuns.getActiveForScope("bridge-stall-scope")).toBeUndefined();
 	});
 });
