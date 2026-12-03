@@ -821,7 +821,12 @@ PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS=60000 pi --model cursor/grok-4.6
 PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS=0 pi --model cursor/grok-4.6 # disable
 ```
 
-The watch arms only after the run's first progress event — the send→first-event window stays governed by `PI_CURSOR_STREAM_STALL_TIMEOUT_*` (60s/30s above), so a slow first token is never cut to this shorter window. After that it runs only while no bridged pi tool call is executing: it disarms when a bridge call is in flight and arms a fresh window once the result goes back to the executor, so bridged pi tools are never cancelled by it no matter how long they run. The wedge it targets is exactly the remaining case — the executor staying silent after receiving a tool result. What it cannot see are Cursor-side tools outside the pi bridge: a tool from a configured Cursor MCP server or a silent Cursor-native command also parks the drain with no progress events. Cursor SDK MCP tool calls are otherwise allowed 3600 seconds by default (see below), and a native shell command that produces output emits progress events, so only a Cursor-side tool that stays **silent longer than the window** is cancelled as unresponsive even though it is healthy. Raise `PI_CURSOR_LIVE_RUN_STALL_TIMEOUT_MS` above your longest silent Cursor-side tool if you hit this.
+The watch arms only after the run's first progress event — the send→first-event window stays governed by `PI_CURSOR_STREAM_STALL_TIMEOUT_*` (60s/30s above), so a slow first token is never cut to this shorter window. After that it runs only while **no tool is executing**: it disarms while any tool call is in flight and arms a fresh window once the last one settles, so tools are never cancelled by it. That covers both sides:
+
+- **Bridged pi tools** report pending state through their bridge, so they are exempt no matter how long they run.
+- **Cursor-side tools** (native `shell`, write/edit/read, configured Cursor MCP) do not go through the bridge and are tracked from the SDK's `tool-call-started` / `tool-call-completed` events instead. A native `shell` running `sleep 20` therefore keeps the watch disarmed for exactly as long as it runs — it is no longer mistaken for a wedge. Each tracked call carries the bound the call itself declares: a `shell`'s `timeout` argument, or the MCP tool timeout (3600s default, see below) for an `mcp` call. Once that bound plus a 30s grace passes without a completion event, the watch resumes, so a completion lost to a dead stream still ends up bounded.
+
+The wedge it targets is exactly the remaining case — the executor staying silent with nothing executing, which in practice means silence after a tool result went back to it.
 
 ### A Cursor MCP tool times out
 

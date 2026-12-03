@@ -91,6 +91,14 @@ export interface CursorLiveRun {
 	chainUserInputAfterCompletion: boolean;
 	debugRecorder?: CursorSdkEventDebugRecorder;
 	nativeDisplay?: CursorNativeToolDisplayState;
+	/**
+	 * Cursor-side tool calls (native shell, Cursor-configured MCP, …) the executor
+	 * has announced but not completed: callId → epoch ms when the tool's own
+	 * timeout runs out. Bridged pi tools are tracked by their bridges instead.
+	 * Lives on the run, not the per-turn coordinator, so the pre-send drain of a
+	 * run left open by an earlier Pi turn still sees what is executing.
+	 */
+	nativeToolCallsInFlight: Map<string, number>;
 }
 
 export interface CursorLiveRunCreateParams {
@@ -121,6 +129,9 @@ export interface CursorLiveRunCoordinator {
 	recordSdkTurnEnded(run: CursorLiveRun, usage?: CursorSdkTurnUsage): void;
 	ignoreFutureSdkTurnUsage(run: CursorLiveRun): void;
 	hasSdkTurnEnded(run: CursorLiveRun): boolean;
+	/** Marks a Cursor-side tool call (native shell, Cursor MCP, …) as executing; the stall watch stays disarmed until it settles. */
+	beginNativeToolCall(run: CursorLiveRun, callId: string, deadlineMs: number): void;
+	endNativeToolCall(run: CursorLiveRun, callId: string): void;
 	queueEvent(run: CursorLiveRun, event: CursorLiveQueuedEvent): void;
 	peekEvent(run: CursorLiveRun): CursorLiveQueuedEvent | undefined;
 	shiftEvent(run: CursorLiveRun): CursorLiveQueuedEvent | undefined;
@@ -158,6 +169,8 @@ type CursorReplayIdResolver = (toolCallId: string) => string | undefined;
 interface ProgressWaiter {
 	resolve: () => void;
 	reject: (error: unknown) => void;
+	/** Re-evaluates a stall-bounded watch in place (a Cursor-side tool started or settled). */
+	resync?: () => void;
 	signal?: AbortSignal;
 	onAbort?: () => void;
 }
@@ -266,6 +279,18 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 		}
 	}
 
+	/**
+	 * Re-evaluates every open stall-bounded wait without settling it, so a tool
+	 * starting or settling mid-wait re-bases its window. Iterating the waiters (not
+	 * a single slot) keeps concurrent waits — a drain and the emit can both wait on
+	 * the same run — from silently dropping the update.
+	 */
+	function resyncStallWaits(run: CursorLiveRun): void {
+		for (const waiter of [...getPrivateState(run).waiters]) {
+			waiter.resync?.();
+		}
+	}
+
 	function removeLeaseWaiter(state: CursorLiveRunPrivateState, waiter: LeaseWaiter): void {
 		const index = state.leaseQueue.indexOf(waiter);
 		if (index >= 0) state.leaseQueue.splice(index, 1);
@@ -346,6 +371,7 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 		unregister(run);
 		clearIdleDisposeTimer(run);
 		state.idleDisposeRequested = false;
+		run.nativeToolCallsInFlight.clear();
 		notifyProgress(run);
 		run.bridgeRun?.cancel("Cursor live run released");
 		for (const toolDisplayId of run.recordedToolDisplayIds) deps.deleteNativeToolDisplay(toolDisplayId);
@@ -405,6 +431,7 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 				resources: { kind: "open" },
 				chainUserInputAfterCompletion: false,
 				debugRecorder: params.debugRecorder,
+				nativeToolCallsInFlight: new Map<string, number>(),
 			};
 			privateStates.set(run, {
 				waiters: new Set(),
@@ -433,6 +460,10 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 			// Release already fixed this run's disposition; a later SDK outcome cannot change it.
 			if (run.resources.kind !== "open") return;
 			run.outcome = outcome;
+			// The run is terminal, so nothing it announced can still be executing. Without
+			// this, a call that announced a start and never a completion (cancelled or
+			// errored mid-tool) would block idle dispose forever and leak the run.
+			run.nativeToolCallsInFlight.clear();
 			notifyProgress(run);
 			coordinator.requestIdleDispose(run);
 		},
@@ -454,6 +485,43 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 
 		hasSdkTurnEnded(run): boolean {
 			return run.accounting.sdkTurnEnded;
+		},
+
+		beginNativeToolCall(run, callId, deadlineMs): void {
+			if (run.resources.kind !== "open") return;
+			// The same call can be announced twice — `partial-tool-call` before
+			// `tool-call-started`, with incomplete args first. The later, fuller args
+			// carry the real declared timeout, so an existing entry takes the new bound.
+			const known = run.nativeToolCallsInFlight.get(callId);
+			if (known === deadlineMs) return;
+			const isNew = known === undefined;
+			run.nativeToolCallsInFlight.set(callId, deadlineMs);
+			run.debugRecorder?.recordCoordinatorEvent("native_tool_call_started", {
+				runId: run.id,
+				callId,
+				deadlineMs,
+				refreshed: !isNew,
+				inFlight: run.nativeToolCallsInFlight.size,
+			});
+			// A Cursor-side tool executing is legitimate silence, exactly like a bridged pi
+			// tool call in flight, so every open wait must stop counting the window now.
+			resyncStallWaits(run);
+		},
+
+		endNativeToolCall(run, callId): void {
+			if (!run.nativeToolCallsInFlight.delete(callId)) return;
+			run.debugRecorder?.recordCoordinatorEvent("native_tool_call_settled", {
+				runId: run.id,
+				callId,
+				inFlight: run.nativeToolCallsInFlight.size,
+			});
+			// The executor now owes a tool result follow-up; that silence is what the
+			// watch bounds, so each open wait gets a fresh full window.
+			const state = getPrivateState(run);
+			resyncStallWaits(run);
+			// An idle dispose deferred while this tool ran resumes now, mirroring what a
+			// bridge pending-call change already does.
+			if (state.idleDisposeRequested || state.idleDisposeTimer) coordinator.requestIdleDispose(run);
 		},
 
 		queueEvent(run, event): void {
@@ -555,6 +623,12 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 					: [];
 				const bridgeUnsubscribes: Array<() => void> = [];
 				let stallTimer: ReturnType<typeof setTimeout> | undefined;
+				let nativeDeadlineTimer: ReturnType<typeof setTimeout> | undefined;
+				const clearNativeDeadlineTimer = (): void => {
+					if (!nativeDeadlineTimer) return;
+					clearTimeout(nativeDeadlineTimer);
+					nativeDeadlineTimer = undefined;
+				};
 				const disarmStallTimer = (): void => {
 					if (!stallTimer) return;
 					clearTimeout(stallTimer);
@@ -562,6 +636,7 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 				};
 				const cleanup = (): void => {
 					state.waiters.delete(waiter);
+					waiter.resync = undefined;
 					if (waiter.onAbort) signal?.removeEventListener("abort", waiter.onAbort);
 					for (const unsubscribe of bridgeUnsubscribes.splice(0)) {
 						try {
@@ -571,6 +646,7 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 						}
 					}
 					disarmStallTimer();
+					clearNativeDeadlineTimer();
 				};
 				const onAbort = (): void => {
 					cleanup();
@@ -583,40 +659,71 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 				};
 				state.waiters.add(waiter);
 				if (stallBounded) {
+					const fireStall = (): void => {
+						cleanup();
+						const error = new CursorLiveRunStallError(stallTimeoutMs, run.id);
+						try {
+							run.debugRecorder?.recordCoordinatorEvent("live_run_progress_stall", {
+								runId: run.id,
+								timeoutMs: stallTimeoutMs,
+							});
+						} catch {
+							// Debug capture must not change waiter settlement.
+						}
+						// Fold the forced cancel into an "error" wait outcome, mirroring the
+						// send-path stream stall watchdog, then stop native tool processes.
+						// The sdkRun interface only declares cancel(); the cast holds because
+						// the single production attachSdkRun caller passes the real SDK Run.
+						if (run.sdkRun) {
+							markCursorLocalRunTerminalError(run.sdkRun as Parameters<typeof markCursorLocalRunTerminalError>[0], {
+								message: error.message,
+							});
+						}
+						void cancelCursorLiveSdkRun(run).catch(() => {});
+						reject(error);
+					};
 					const armStallTimer = (): void => {
 						if (stallTimer) return;
-						stallTimer = setTimeout(() => {
-							cleanup();
-							const error = new CursorLiveRunStallError(stallTimeoutMs, run.id);
-							try {
-								run.debugRecorder?.recordCoordinatorEvent("live_run_progress_stall", {
-									runId: run.id,
-									timeoutMs: stallTimeoutMs,
-								});
-							} catch {
-								// Debug capture must not change waiter settlement.
-							}
-							// Fold the forced cancel into an "error" wait outcome, mirroring the
-							// send-path stream stall watchdog, then stop native tool processes.
-							// The sdkRun interface only declares cancel(); the cast holds because
-							// the single production attachSdkRun caller passes the real SDK Run.
-							if (run.sdkRun) {
-								markCursorLocalRunTerminalError(run.sdkRun as Parameters<typeof markCursorLocalRunTerminalError>[0], {
-									message: error.message,
-								});
-							}
-							void cancelCursorLiveSdkRun(run).catch(() => {});
-							reject(error);
-						}, stallTimeoutMs);
+						stallTimer = setTimeout(fireStall, stallTimeoutMs);
 						stallTimer.unref?.();
 					};
-					// A bridged pi tool executing keeps the run legitimately silent; the
-					// wedge this watch catches is silence after the result went back to
-					// the executor. Only bound the wait with no bridge call in flight,
-					// and give the executor a fresh window once the last call settles.
+					const earliestNativeDeadline = (): number | undefined => {
+						let earliest: number | undefined;
+						for (const deadline of run.nativeToolCallsInFlight.values()) {
+							if (earliest === undefined || deadline < earliest) earliest = deadline;
+						}
+						return earliest;
+					};
+					// A tool outliving its bound while another one is still within its own
+					// window is not evidence of a dead stream, so re-arm for the next
+					// deadline instead of firing early.
+					const onNativeDeadline = (): void => {
+						nativeDeadlineTimer = undefined;
+						const now = Date.now();
+						if ([...run.nativeToolCallsInFlight.values()].some((deadline) => deadline > now)) {
+							syncStallTimer();
+							return;
+						}
+						if (stallBridges.some((bridge) => bridge.hasPendingToolCalls())) return;
+						armStallTimer();
+					};
+					// Executing a tool keeps the run legitimately silent — a native shell
+					// running `sleep 20` emits nothing for its whole lifetime — so the watch
+					// must not run then. That holds for bridged pi tools and Cursor-side ones
+					// alike; the wedge it targets is the executor idle with nothing running.
+					// The disarm is bounded per call, so a completion that never arrives
+					// cannot park the drain forever.
 					const syncStallTimer = (): void => {
-						if (stallBridges.some((bridge) => bridge.hasPendingToolCalls())) disarmStallTimer();
-						else armStallTimer();
+						disarmStallTimer();
+						clearNativeDeadlineTimer();
+						const deadline = earliestNativeDeadline();
+						if (deadline !== undefined) {
+							nativeDeadlineTimer = setTimeout(onNativeDeadline, Math.max(0, deadline - Date.now()));
+							nativeDeadlineTimer.unref?.();
+							return;
+						}
+						if (stallBridges.some((bridge) => bridge.hasPendingToolCalls())) return;
+						armStallTimer();
 					};
 					for (const bridge of stallBridges) {
 						try {
@@ -625,6 +732,7 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 							// A bridge that cannot report pending state fails open: the wait stays bounded.
 						}
 					}
+					waiter.resync = syncStallTimer;
 					syncStallTimer();
 				}
 				if (signal?.aborted) {
@@ -653,17 +761,27 @@ export function createCursorLiveRunCoordinator(deps: CursorLiveRunCoordinatorDep
 			state.idleDisposeRequested = true;
 			if (state.leased || state.leaseQueue.length > 0 ||
 				[run.bridgeRun, run.sessionBridgeRun].some((bridge) => bridge?.hasPendingToolCalls())) return;
+			// Release cancels the SDK run, killing any tool still executing in it, so the
+			// dispose waits out a Cursor-side tool's own declared bound. An entry whose
+			// bound already lapsed is stale — its completion was lost — and must not keep
+			// the run alive.
+			const now = Date.now();
+			let untilDeadline = 0;
+			for (const deadline of run.nativeToolCallsInFlight.values()) {
+				if (deadline > now) untilDeadline = Math.max(untilDeadline, deadline - now);
+			}
 			state.idleDisposeTimer = setTimeout(() => {
 				state.idleDisposeTimer = undefined;
 				if (state.leased || state.leaseQueue.length > 0 ||
-					[run.bridgeRun, run.sessionBridgeRun].some((bridge) => bridge?.hasPendingToolCalls())) {
+					[run.bridgeRun, run.sessionBridgeRun].some((bridge) => bridge?.hasPendingToolCalls()) ||
+					[...run.nativeToolCallsInFlight.values()].some((deadline) => deadline > Date.now())) {
 					coordinator.requestIdleDispose(run);
 					return;
 				}
 				void coordinator.release(run).catch(() => {
 					// Idle dispose must not leave release failures as unhandled rejections.
 				});
-			}, deps.getIdleDisposeMs());
+			}, Math.max(deps.getIdleDisposeMs(), untilDeadline + 1));
 			state.idleDisposeTimer.unref?.();
 		},
 

@@ -34,6 +34,7 @@ import {
 	getToolFingerprint,
 } from "./cursor-provider-turn-tool-ledger.js";
 import { readCursorSdkTurnUsageFromUpdate, type CursorSdkTurnUsage } from "./cursor-usage-accounting.js";
+import { resolveCursorNativeToolDeadlineMs } from "./cursor-native-tool-deadline.js";
 
 export interface CursorSdkTurnCoordinatorOptions {
 	stream: AssistantMessageEventStream;
@@ -184,6 +185,12 @@ export class CursorSdkTurnCoordinator {
 		}
 		if (update.type === "partial-tool-call") {
 			this.lifecycleEmitter.maybeSchedule(update.callId, update.toolCall);
+			// Partial args still announce that this call is executing; tracking it here
+			// too means the disarm does not depend on which start update the executor
+			// happens to emit. Bridged tools report through their bridge instead.
+			if (!this.liveRun?.bridgeRun?.isBridgeMcpToolCall(update.toolCall)) {
+				this.beginNativeToolTracking(update.callId, update.toolCall);
+			}
 			return;
 		}
 		if (update.type === "tool-call-started") {
@@ -195,6 +202,7 @@ export class CursorSdkTurnCoordinator {
 				if (isCursorShellToolCall(update.toolCall) && typeof update.callId === "string") {
 					this.shellOutput.onShellToolStarted(update.callId);
 				}
+				this.beginNativeToolTracking(update.callId, update.toolCall);
 			}
 			return;
 		}
@@ -212,6 +220,7 @@ export class CursorSdkTurnCoordinator {
 					this.shellOutput.onShellToolCleared(callId);
 				},
 			});
+			this.endNativeToolTracking(update.callId, resolution.action === "handle" ? resolution.matchedStartedCallId : undefined);
 			if (resolution.action === "ignore-bridge") {
 				this.displayRouter.recordIgnoreBridgeDecision(resolution.identity, getToolName(update.toolCall), "delta");
 				return;
@@ -283,6 +292,7 @@ export class CursorSdkTurnCoordinator {
 				this.shellOutput.onShellToolCleared(callId);
 			},
 		});
+		this.endNativeToolTracking(stepId, resolution.action === "handle" ? resolution.matchedStartedCallId : undefined);
 		if (resolution.action === "ignore-bridge") {
 			this.displayRouter.recordIgnoreBridgeDecision(resolution.identity, getToolName(toolCall), "step");
 			return;
@@ -299,6 +309,26 @@ export class CursorSdkTurnCoordinator {
 	handleTranscriptCompletedToolCalls(toolCalls: readonly { identity: string; toolCall: unknown }[]): void {
 		for (const { identity, toolCall } of toolCalls) {
 			this.handleCompletedToolCall(toolCall, { identity, source: "transcript" });
+		}
+	}
+
+	/**
+	 * Every Cursor-side tool call (native shell, Cursor MCP, …) that runs inside the
+	 * SDK run emits silence while it executes — `shell` with `sleep 20` produces no
+	 * stream event for 20s. Recording the call keeps the live-run stall watch from
+	 * reading that silence as a wedge. Bridged pi tools are excluded on purpose:
+	 * their bridges already report pending state.
+	 */
+	private beginNativeToolTracking(callId: unknown, toolCall: unknown): void {
+		if (!this.liveRun || typeof callId !== "string" || callId.length === 0) return;
+		cursorLiveRuns.beginNativeToolCall(this.liveRun, callId, resolveCursorNativeToolDeadlineMs(toolCall, Date.now()));
+	}
+
+	private endNativeToolTracking(callId: unknown, matchedStartedCallId?: string): void {
+		if (!this.liveRun) return;
+		if (typeof callId === "string" && callId.length > 0) cursorLiveRuns.endNativeToolCall(this.liveRun, callId);
+		if (matchedStartedCallId && matchedStartedCallId !== callId) {
+			cursorLiveRuns.endNativeToolCall(this.liveRun, matchedStartedCallId);
 		}
 	}
 

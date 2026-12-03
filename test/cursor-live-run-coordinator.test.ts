@@ -1,5 +1,5 @@
 import { scheduler } from "node:timers/promises";
-import type { SDKAgent } from "@cursor/sdk";
+import type { InteractionUpdate, SDKAgent } from "@cursor/sdk";
 import { createAssistantMessageEventStream, type ToolResultMessage } from "@earendil-works/pi-ai";
 import { makeAssistantMessage, makeContext, makeModel } from "./helpers/pi-harness.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +14,7 @@ import {
 	hasTrailingUserMessagesAfterToolResults,
 	type CursorLiveRun,
 } from "../src/cursor-live-run-coordinator.js";
+import { CursorSdkTurnCoordinator } from "../src/cursor-provider-turn-coordinator.js";
 import type { CursorPiToolBridgeRun } from "../src/cursor-pi-tool-bridge.js";
 import {
 	cursorLiveRuns,
@@ -821,6 +822,179 @@ describe("cursor live run coordinator", () => {
 		expect(bridge.onPendingToolCallsChanged).toHaveBeenCalledTimes(2);
 		expect(unsubscribes[0]).not.toHaveBeenCalled();
 		expect(unsubscribes[1]).toHaveBeenCalledOnce();
+	});
+
+	it("holds the stall watch while a Cursor-side tool call executes, then arms a fresh window when it settles", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const run = startRun(coordinator, {});
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+
+		// The executor announced a native shell with `sleep 20`: it emits no stream event
+		// for its whole lifetime, which is exactly the shape that was cancelled as a wedge.
+		coordinator.beginNativeToolCall(run, "Shell_0_0227f832-957a1", Date.now() + 60_000);
+		const wait = coordinator.waitForProgress(run, undefined, 1000);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+
+		// The result went back to the executor; the follow-up silence is what the watch bounds.
+		coordinator.endNativeToolCall(run, "Shell_0_0227f832-957a1");
+		const rejection = expect(wait).rejects.toThrowError(CursorLiveRunStallError);
+		await vi.advanceTimersByTimeAsync(999);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await rejection;
+		expect(sdkCancel).toHaveBeenCalledOnce();
+	});
+
+	it("re-arms a full window when a Cursor-side tool settles instead of firing on a stale timer", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const run = startRun(coordinator, {});
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+
+		const wait = coordinator.waitForProgress(run, undefined, 1000);
+		await vi.advanceTimersByTimeAsync(800);
+		// A tool starting mid-wait must cancel the running 1000ms timer, not pause it.
+		coordinator.beginNativeToolCall(run, "shell-mid-wait", Date.now() + 60_000);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+
+		coordinator.endNativeToolCall(run, "shell-mid-wait");
+		const rejection = expect(wait).rejects.toThrowError(CursorLiveRunStallError);
+		await vi.advanceTimersByTimeAsync(999);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await rejection;
+	});
+
+	it("resumes the stall watch when a Cursor-side tool outlives its own declared timeout", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const run = startRun(coordinator, {});
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+
+		// `timeout: 2000` plus the 30s grace: a completion that never arrives must not
+		// keep the watch disarmed for the rest of the run.
+		coordinator.beginNativeToolCall(run, "shell-dead", Date.now() + 32_000);
+		const wait = coordinator.waitForProgress(run, undefined, 1000);
+		const rejection = expect(wait).rejects.toThrowError(CursorLiveRunStallError);
+		await vi.advanceTimersByTimeAsync(31_999);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await vi.advanceTimersByTimeAsync(1000);
+		await rejection;
+		expect(sdkCancel).toHaveBeenCalledOnce();
+	});
+
+	it("does not release a run with a Cursor-side tool still in flight", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const release = vi.spyOn(coordinator, "release");
+		const run = startRun(coordinator, {});
+		coordinator.beginNativeToolCall(run, "shell-in-flight", Date.now() + 60_000);
+
+		coordinator.requestIdleDispose(run);
+		await vi.advanceTimersByTimeAsync(60_000);
+		expect(release).not.toHaveBeenCalled();
+
+		coordinator.endNativeToolCall(run, "shell-in-flight");
+		await vi.advanceTimersByTimeAsync(10);
+		expect(release).toHaveBeenCalledOnce();
+		await coordinator.release(run);
+	});
+
+	it("re-bases a Cursor-side call's disarm when the fuller args carry the real timeout", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const run = startRun(coordinator, {});
+		const sdkCancel = vi.fn().mockResolvedValue(undefined);
+		coordinator.attachSdkRun(run, { cancel: sdkCancel });
+		markRunProgressed(coordinator, run);
+
+		// `partial-tool-call` streams args as they are generated and has no timeout yet,
+		// so the first bound is the generic cap; `tool-call-started` then carries the
+		// real `timeout`. The later, shorter bound must replace the earlier one.
+		coordinator.beginNativeToolCall(run, "shell-partial", Date.now() + 630_000);
+		const wait = coordinator.waitForProgress(run, undefined, 1000);
+		await vi.advanceTimersByTimeAsync(5000);
+		expect(sdkCancel).not.toHaveBeenCalled();
+
+		coordinator.beginNativeToolCall(run, "shell-partial", Date.now() + 32_000);
+		const rejection = expect(wait).rejects.toThrowError(CursorLiveRunStallError);
+		await vi.advanceTimersByTimeAsync(31_999);
+		expect(sdkCancel).not.toHaveBeenCalled();
+		await vi.advanceTimersByTimeAsync(1);
+		await vi.advanceTimersByTimeAsync(1000);
+		await rejection;
+		expect(sdkCancel).toHaveBeenCalledOnce();
+	});
+
+	it("releases a run whose Cursor-side call never reported completion", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const release = vi.spyOn(coordinator, "release");
+		const run = startRun(coordinator, {});
+
+		// Its declared bound already lapsed: the completion was lost with the stream, so
+		// the entry is stale and must not park idle dispose forever.
+		coordinator.beginNativeToolCall(run, "shell-lost", Date.now() - 1);
+		coordinator.requestIdleDispose(run);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(release).toHaveBeenCalledOnce();
+		await coordinator.release(run);
+	});
+
+	it("clears in-flight Cursor-side calls when the run settles", async () => {
+		vi.useFakeTimers();
+		const { coordinator } = makeCoordinator();
+		const release = vi.spyOn(coordinator, "release");
+		const run = startRun(coordinator, {});
+		coordinator.beginNativeToolCall(run, "shell-cancelled", Date.now() + 600_000);
+
+		// Cancelled mid-tool: no completion event will ever arrive for that call.
+		coordinator.settle(run, { kind: "cancelled", abortMessage: "cancelled" });
+		expect(run.nativeToolCallsInFlight.size).toBe(0);
+		await vi.advanceTimersByTimeAsync(10);
+		expect(release).toHaveBeenCalledOnce();
+		await coordinator.release(run);
+	});
+
+	it("tracks a Cursor-side tool from its partial announcement through completion", async () => {
+		const run = startRun(cursorLiveRuns, {});
+		const turnCoordinator = new CursorSdkTurnCoordinator({
+			stream: createAssistantMessageEventStream(),
+			partial: makeAssistantMessage(""),
+			cwd: process.cwd(),
+			useNativeToolReplay: false,
+			nativeReplayId: "cursor-replay-1",
+			textDeltas: [],
+			liveRun: run,
+		});
+		const toolCall = { name: "shell", args: { command: "sleep 20", timeout: 30_000 } };
+		const delta = (update: unknown) => turnCoordinator.handleDelta(update as InteractionUpdate);
+
+		// Arg streaming alone already proves the call is executing.
+		delta({ type: "partial-tool-call", callId: "Shell_0_partial", modelCallId: "model-1", toolCall });
+		expect(run.nativeToolCallsInFlight.has("Shell_0_partial")).toBe(true);
+
+		delta({
+			type: "tool-call-completed",
+			callId: "Shell_0_partial",
+			modelCallId: "model-1",
+			toolCall: {
+				...toolCall,
+				result: { status: "success", value: { exitCode: 0, signal: "", stdout: "done", stderr: "", executionTime: 20_000 } },
+			},
+		});
+		expect(run.nativeToolCallsInFlight.has("Shell_0_partial")).toBe(false);
+		await cursorLiveRuns.release(run);
 	});
 
 	it("leaves the pre-first-progress window unbounded, then arms the stall watch after first progress", async () => {
