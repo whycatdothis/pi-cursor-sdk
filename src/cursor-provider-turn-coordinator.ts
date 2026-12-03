@@ -35,6 +35,21 @@ import {
 } from "./cursor-provider-turn-tool-ledger.js";
 import { readCursorSdkTurnUsageFromUpdate, type CursorSdkTurnUsage } from "./cursor-usage-accounting.js";
 import { resolveCursorNativeToolDeadlineMs } from "./cursor-native-tool-deadline.js";
+import { MCP_SERVER_NAME } from "./cursor-pi-tool-bridge-constants.js";
+
+/**
+ * An MCP-envelope call (`mcp` or the bridge server name) cannot be told apart from
+ * a bridged pi tool call until its args carry the destination — and partial args
+ * stream in incrementally, so a partial view is not enough. Tracking one as a
+ * Cursor-side call from a partial would hand a bridged call the 3600s MCP budget,
+ * and if the call then wedges before reaching the bridge, that entry disarms the
+ * live-run stall watch for an hour. MCP envelopes are tracked from
+ * `tool-call-started`, which carries the full identity.
+ */
+function isCursorMcpEnvelopeToolCall(toolCall: unknown): boolean {
+	const name = getToolName(toolCall);
+	return name === "mcp" || name === MCP_SERVER_NAME;
+}
 
 export interface CursorSdkTurnCoordinatorOptions {
 	stream: AssistantMessageEventStream;
@@ -187,14 +202,18 @@ export class CursorSdkTurnCoordinator {
 			this.lifecycleEmitter.maybeSchedule(update.callId, update.toolCall);
 			// Partial args still announce that this call is executing; tracking it here
 			// too means the disarm does not depend on which start update the executor
-			// happens to emit. Bridged tools report through their bridge instead.
-			if (!this.liveRun?.bridgeRun?.isBridgeMcpToolCall(update.toolCall)) {
+			// happens to emit. Bridged tools report through their bridge instead, and
+			// MCP envelopes defer to tool-call-started (see isCursorMcpEnvelopeToolCall).
+			if (!isCursorMcpEnvelopeToolCall(update.toolCall) && !this.isBridgeMcpCall(update.toolCall)) {
 				this.beginNativeToolTracking(update.callId, update.toolCall);
 			}
 			return;
 		}
 		if (update.type === "tool-call-started") {
-			if (this.liveRun?.bridgeRun?.isBridgeMcpToolCall(update.toolCall)) {
+			if (this.isBridgeMcpCall(update.toolCall)) {
+				// The bridge owns this call's pending state from here; drop any entry a
+				// partial announcement tracked before the args identified it as bridged.
+				this.endNativeToolTracking(update.callId);
 				if (typeof update.callId === "string") this.ledger.markBridgeStarted(update.callId);
 			} else {
 				this.lifecycleEmitter.maybeSchedule(update.callId, update.toolCall);
@@ -310,6 +329,12 @@ export class CursorSdkTurnCoordinator {
 		for (const { identity, toolCall } of toolCalls) {
 			this.handleCompletedToolCall(toolCall, { identity, source: "transcript" });
 		}
+	}
+
+	/** Bridge identity comes from the run-scoped bridge or the session one, whichever answers. */
+	private isBridgeMcpCall(toolCall: unknown): boolean {
+		return (this.liveRun?.bridgeRun?.isBridgeMcpToolCall(toolCall) ?? false)
+			|| (this.liveRun?.sessionBridgeRun?.isBridgeMcpToolCall(toolCall) ?? false);
 	}
 
 	/**

@@ -997,6 +997,70 @@ describe("cursor live run coordinator", () => {
 		await cursorLiveRuns.release(run);
 	});
 
+	it("never tracks a bridged MCP call as native, even when partial args arrive before its identity", async () => {
+		const bridge = makeBridgeRun("bridge-mcp-partial");
+		// Bridge identity needs args.toolName, which only streams in later.
+		bridge.isBridgeMcpToolCall = vi.fn((toolCall: unknown) =>
+			typeof (toolCall as { args?: { toolName?: unknown } }).args?.toolName === "string");
+		const run = startRun(cursorLiveRuns, { bridgeRun: bridge });
+		const turnCoordinator = new CursorSdkTurnCoordinator({
+			stream: createAssistantMessageEventStream(),
+			partial: makeAssistantMessage(""),
+			cwd: process.cwd(),
+			useNativeToolReplay: false,
+			nativeReplayId: "cursor-replay-1",
+			textDeltas: [],
+			liveRun: run,
+		});
+		const delta = (update: unknown) => turnCoordinator.handleDelta(update as InteractionUpdate);
+		const partialArgs = { providerIdentifier: "pi_tools", args: { code: "await searchTools()" } };
+		const fullArgs = { ...partialArgs, toolName: "pi__codemode" };
+
+		// Partial args cannot identify the destination yet; an MCP envelope must not be
+		// tracked here, or a wedged bridged call would disarm the stall watch for 3600s.
+		delta({ type: "partial-tool-call", callId: "chatcmpl-tool-540330", modelCallId: "model-1", toolCall: { name: "mcp", args: partialArgs } });
+		expect(run.nativeToolCallsInFlight.has("chatcmpl-tool-540330")).toBe(false);
+
+		// Started carries the full identity and routes the call to the bridge.
+		delta({ type: "tool-call-started", callId: "chatcmpl-tool-540330", modelCallId: "model-1", toolCall: { name: "mcp", args: fullArgs } });
+		expect(run.nativeToolCallsInFlight.has("chatcmpl-tool-540330")).toBe(false);
+
+		// No completion ever arrives (the call wedged before reaching the bridge):
+		// nothing may linger in the native in-flight map.
+		expect(run.nativeToolCallsInFlight.size).toBe(0);
+		await cursorLiveRuns.release(run);
+	});
+
+	it("still tracks a genuine Cursor-side MCP call from its tool-call-started", async () => {
+		const run = startRun(cursorLiveRuns, {});
+		const turnCoordinator = new CursorSdkTurnCoordinator({
+			stream: createAssistantMessageEventStream(),
+			partial: makeAssistantMessage(""),
+			cwd: process.cwd(),
+			useNativeToolReplay: false,
+			nativeReplayId: "cursor-replay-1",
+			textDeltas: [],
+			liveRun: run,
+		});
+		const delta = (update: unknown) => turnCoordinator.handleDelta(update as InteractionUpdate);
+		const toolCall = { name: "mcp", args: { providerIdentifier: "cursor_mcp", toolName: "cursor_ide_search", args: {} } };
+
+		delta({ type: "partial-tool-call", callId: "Mcp_0", modelCallId: "model-1", toolCall });
+		expect(run.nativeToolCallsInFlight.has("Mcp_0")).toBe(false);
+
+		delta({ type: "tool-call-started", callId: "Mcp_0", modelCallId: "model-1", toolCall });
+		expect(run.nativeToolCallsInFlight.has("Mcp_0")).toBe(true);
+
+		delta({
+			type: "tool-call-completed",
+			callId: "Mcp_0",
+			modelCallId: "model-1",
+			toolCall: { ...toolCall, result: { status: "success", value: { matches: [] } } },
+		});
+		expect(run.nativeToolCallsInFlight.has("Mcp_0")).toBe(false);
+		await cursorLiveRuns.release(run);
+	});
+
 	it("leaves the pre-first-progress window unbounded, then arms the stall watch after first progress", async () => {
 		vi.useFakeTimers();
 		const { coordinator } = makeCoordinator();
